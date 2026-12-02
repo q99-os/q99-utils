@@ -19,6 +19,20 @@ class JobStatus(StrEnum):
     FAILED = "FAILED"
 
 
+class DeviceInfo(BaseModel):
+    """What a device is and whether it can run jobs."""
+
+    id: str
+    name: str
+    num_qubits: int
+    native_gates: list[str]
+    # Pairs of connected qubits; None means every qubit connects to every other.
+    coupling_map: list[tuple[int, int]] | None
+    program_formats: list[str]
+    # False for description-only devices: compile targets that can't run jobs.
+    runnable: bool
+
+
 class JobRef(BaseModel):
     """What is kept to find a submitted job again."""
 
@@ -38,4 +52,4 @@ class JobResult(BaseModel):
     status: JobStatus
 
 
-__all__ = ["JobRef", "JobResult", "JobStatus"]
+__all__ = ["DeviceInfo", "JobRef", "JobResult", "JobStatus"]
