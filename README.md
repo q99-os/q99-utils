@@ -16,7 +16,7 @@ q99_utils/
 │   ├── reports.py              UMReport, UMReportSection
 │   └── scheduling.py           UMCrontab, UMTaskSchedule
 ├── integrations/       integraciones con fuentes externas (tiene su propio README)
-├── quantum/            computadoras cuánticas detrás de una sola interfaz
+├── quantum/            computadoras cuánticas detrás de una sola interfaz (correr circuitos, catálogo de dispositivos)
 │   ├── base.py                 QPUProvider (el contrato)
 │   ├── types.py                JobRef, JobResult, JobStatus
 │   ├── qdmi.py                 QDMIProvider: dispositivos QDMI (por ahora el simulador DDSIM)

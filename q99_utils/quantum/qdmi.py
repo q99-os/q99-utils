@@ -1,4 +1,4 @@
-"""QPUProvider over QDMI devices: the bundled DDSIM simulator for now.
+"""QPUProvider over QDMI devices: the bundled DDSIM simulator and description-only devices for now.
 
 Requires the ``quantum`` extra: ``pip install q99-utils[quantum]``.
 """
@@ -10,7 +10,7 @@ from typing import Any
 
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.quantum import _driver
-from q99_utils.quantum.types import JobRef, JobResult, JobStatus
+from q99_utils.quantum.types import DeviceInfo, JobRef, JobResult, JobStatus
 
 
 class QDMIProvider:
@@ -23,6 +23,14 @@ class QDMIProvider:
     def __init__(self) -> None:
         self._devices: dict[str, Any] = {}
         self._jobs: dict[str, Any] = {}
+
+    async def list_devices(self) -> list[DeviceInfo]:
+        ids = await asyncio.to_thread(_driver.device_ids)
+        return [await self.get_device(device_id) for device_id in ids]
+
+    async def get_device(self, device_id: str) -> DeviceInfo:
+        device = await self._device(device_id)
+        return DeviceInfo(**await asyncio.to_thread(_driver.describe, device))
 
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
         device = await self._device(device_id)
@@ -43,6 +51,8 @@ class QDMIProvider:
 
     async def _device(self, device_id: str) -> Any:
         if device_id not in self._devices:
+            if device_id not in await asyncio.to_thread(_driver.device_ids):
+                raise ResourceNotFound(f"Unknown device {device_id}.")
             self._devices[device_id] = await asyncio.to_thread(_driver.open_device, device_id)
         return self._devices[device_id]
 

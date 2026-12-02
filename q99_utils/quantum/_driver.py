@@ -19,8 +19,31 @@ except ImportError as exc:
     ) from exc
 
 
+def device_ids() -> list[str]:
+    """Registered device ids, without loading or starting any device."""
+    return list(qdmi.builtin_driver.registered_device_ids())
+
+
 def open_device(device_id: str) -> Any:
-    return qdmi.open_device(device_id)
+    """Opens this one device only. ``qdmi.open_device`` would start every installed
+    device first, and Braket's then waits on the AWS metadata service."""
+    return qdmi.builtin_driver.open_device(device_id)
+
+
+def describe(device: Any) -> dict[str, Any]:
+    """The device's fields for ``DeviceInfo``."""
+    formats = [program_format.name for program_format in device.supported_program_formats()]
+    coupling = device.coupling_map()
+    return {
+        "id": device.id,
+        "name": device.name(),
+        "num_qubits": device.qubits_num(),
+        "native_gates": [operation.name() for operation in device.operations()],
+        "coupling_map": None if coupling is None else [(a.index(), b.index()) for a, b in coupling],
+        "program_formats": formats,
+        # Description-only devices report no formats (match on this, not on error text).
+        "runnable": bool(formats),
+    }
 
 
 def submit_qasm3(device: Any, program: str, shots: int) -> Any:
@@ -41,4 +64,4 @@ def job_counts(job: Any) -> dict[str, int]:
     return {str(key): int(value) for key, value in job.get_counts().items()}
 
 
-__all__ = ["job_counts", "job_id", "job_status", "open_device", "submit_qasm3"]
+__all__ = ["describe", "device_ids", "job_counts", "job_id", "job_status", "open_device", "submit_qasm3"]
