@@ -32,6 +32,8 @@ quantum = [
 
 [dependency-groups]
 dev = [
+    # Lets plain `uv run pytest` run the quantum tests; the version stays in the extra.
+    "q99-utils[quantum]",
     "pip-audit==2.10.0",
     "bandit==1.9.4",
     "pytest==9.0.2",

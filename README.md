@@ -38,5 +38,5 @@ q99-utils[google]      # + la integración de Google Drive
 q99-utils[quantum]     # + MQT Core para los proveedores cuánticos (QDMI)
 ```
 
-Los tests de `quantum/` que usan el simulador se saltean sin el extra:
-`uv run --extra quantum pytest tests/quantum`.
+El grupo `dev` instala el extra `quantum`, así que `uv run pytest` también corre
+los tests de `quantum/` con el simulador.

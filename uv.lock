@@ -1045,6 +1045,7 @@ dev = [
     { name = "pip-audit" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
+    { name = "q99-utils", extra = ["quantum"] },
 ]
 
 [package.metadata]
@@ -1066,6 +1067,7 @@ dev = [
     { name = "pip-audit", specifier = "==2.10.0" },
     { name = "pytest", specifier = "==9.0.2" },
     { name = "pytest-asyncio", specifier = "==1.3.0" },
+    { name = "q99-utils", extras = ["quantum"] },
 ]
 
 [[package]]
