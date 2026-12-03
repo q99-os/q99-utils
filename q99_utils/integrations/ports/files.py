@@ -14,6 +14,7 @@ class IndexedFile(NamedTuple):
     source_modified_at: Optional[int]
     content_hash: Optional[str]
     permissions: List[str]
+    status: Optional[str] = None
 
 
 @runtime_checkable

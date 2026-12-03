@@ -1,0 +1,362 @@
+"""Delegated Smartsheet OAuth grant shared by onboarding and chat tools."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import json
+import math
+import re
+from typing import Awaitable, Callable
+
+import httpx
+
+from q99_utils.enums import SourceEnum
+from q99_utils.integrations.core import (
+    AccessDenied,
+    AppCredentialExpired,
+    CredentialExpired,
+    IntegrationError,
+    SourceIntegrationInterface,
+    register,
+)
+from q99_utils.models import OnboardingData
+from q99_utils.models import PermissionTokens
+from q99_utils.integrations.core import classify_change
+from q99_utils.integrations.discovery import ChangeKind, DiscoveredFile, ResourceNode
+
+
+# Fixed provider hosts: a configured region can never turn OAuth or MCP into an
+# arbitrary outbound request.
+REGIONS = {
+    "https://api.smartsheet.com/2.0": (
+        "https://app.smartsheet.com/b/authorize", "https://mcp.smartsheet.com"
+    ),
+    "https://api.smartsheet.eu/2.0": (
+        "https://app.smartsheet.eu/b/authorize", "https://mcp.smartsheet.eu"
+    ),
+    "https://api.smartsheet.au/2.0": (
+        "https://app.smartsheet.au/b/authorize", "https://mcp.smartsheet.au"
+    ),
+}
+DEFAULT_API_BASE = "https://api.smartsheet.com/2.0"
+SHEET_PAGE_SIZE = 100
+_REFERENCE = re.compile(r"^sheets/([0-9]+)/pages/([1-9][0-9]*)$")
+
+
+class SheetUnavailable(Exception):
+    """A selected sheet was removed or the connected user lost access."""
+
+
+def _row_document(sheet: dict) -> str:
+    """Keep names and row IDs alongside values so retrieved chunks retain context."""
+    columns = {str(column["id"]): column["title"] for column in sheet.get("columns", [])}
+    lines = [f"# {sheet.get('name') or 'Smartsheet sheet'}", ""]
+    if sheet.get("permalink"):
+        lines.extend([f"Source: {sheet['permalink']}", ""])
+    for row in sheet.get("rows", []):
+        lines.append(f"## Row {row.get('rowNumber', '?')} (ID {row['id']})")
+        if row.get("parentId"):
+            lines.append(f"Parent row ID: {row['parentId']}")
+        for cell in row.get("cells", []):
+            value = cell.get("displayValue")
+            if value is None:
+                value = cell.get("value")
+            if value is None or value == "":
+                continue
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+            lines.append(f"{columns.get(str(cell.get('columnId')), 'Column')}: {value}")
+        lines.append("")
+    return "\n".join(lines).strip() + "\n"
+
+
+def region_urls(api_base: str | None) -> tuple[str, str, str]:
+    base = (api_base or DEFAULT_API_BASE).rstrip("/")
+    if base not in REGIONS:
+        raise ValueError("Choose a supported Smartsheet region (US, EU or AU).")
+    authorization_url, mcp_url = REGIONS[base]
+    return base, authorization_url, mcp_url
+
+
+async def exchange_token(
+    *, api_base: str | None, client_id: str, client_secret: str,
+    grant_type: str, value: str,
+) -> dict:
+    """Exchange a code or rotate the refresh grant at the region's token URL."""
+    base, _, _ = region_urls(api_base)
+    if grant_type not in {"authorization_code", "refresh_token"}:
+        raise ValueError("Unsupported Smartsheet OAuth grant")
+    field = "code" if grant_type == "authorization_code" else "refresh_token"
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(
+            f"{base}/token",
+            data={
+                "grant_type": grant_type,
+                field: value,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+        )
+    if response.status_code >= 400:
+        try:
+            error = response.json().get("error")
+        except (ValueError, AttributeError):
+            error = None
+        if error == "invalid_client":
+            raise AppCredentialExpired("Smartsheet rejected the OAuth application.", source="smartsheet")
+        if error == "invalid_grant":
+            raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
+        raise IntegrationError(f"Smartsheet token exchange failed ({response.status_code}).")
+    payload = response.json()
+    if not payload.get("access_token") or not payload.get("refresh_token"):
+        raise IntegrationError("Smartsheet did not return a complete token pair.")
+    return payload
+
+
+class SmartsheetClient:
+    def __init__(
+        self,
+        credentials: OnboardingData,
+        on_refresh: Callable[[OnboardingData], Awaitable[None]] | None = None,
+    ) -> None:
+        if not credentials.api_key:
+            raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
+        self.credentials = credentials
+        self.base, _, self.mcp_url = region_urls(credentials.api_base)
+        self.on_refresh = on_refresh
+
+    async def _refresh(self) -> None:
+        credentials = self.credentials
+        if not all((credentials.refresh_token, credentials.client_id, credentials.client_secret)):
+            raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
+        tokens = await exchange_token(
+            api_base=self.base,
+            client_id=credentials.client_id,
+            client_secret=credentials.client_secret,
+            grant_type="refresh_token",
+            value=credentials.refresh_token,
+        )
+        updated = credentials.model_copy(update={
+            "api_key": tokens["access_token"],
+            "refresh_token": tokens["refresh_token"],
+        })
+        if self.on_refresh:
+            await self.on_refresh(updated)
+        self.credentials = updated
+
+    async def me(self) -> dict:
+        """Validate the grant and refresh once before handing its token to MCP."""
+        for attempt in range(2):
+            async with httpx.AsyncClient(timeout=20) as client:
+                response = await client.get(
+                    f"{self.base}/users/me",
+                    headers={"Authorization": f"Bearer {self.credentials.api_key}"},
+                )
+            if response.status_code == 401 and attempt == 0:
+                await self._refresh()
+                continue
+            if response.status_code == 401:
+                raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
+            if response.status_code == 403:
+                raise AccessDenied("Smartsheet denied access to this account.")
+            if response.status_code >= 400:
+                raise IntegrationError(f"Smartsheet account check failed ({response.status_code}).")
+            return response.json()
+        raise AssertionError("Smartsheet account check exhausted its retry")
+
+    async def get(self, path: str, *, params: dict | None = None) -> dict:
+        """Read REST data with one token refresh and bounded provider throttling."""
+        refreshed = False
+        for attempt in range(6):
+            async with httpx.AsyncClient(timeout=40) as client:
+                response = await client.get(
+                    f"{self.base}/{path.lstrip('/')}",
+                    params=params,
+                    headers={"Authorization": f"Bearer {self.credentials.api_key}"},
+                )
+            if response.status_code == 401 and not refreshed:
+                await self._refresh()
+                refreshed = True
+                continue
+            if response.status_code == 401:
+                raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
+            if response.status_code in (403, 404):
+                raise SheetUnavailable("Smartsheet sheet is unavailable to this account.")
+            if response.status_code == 429 and attempt < 5:
+                raw = response.headers.get("Retry-After", "")
+                delay = min(int(raw), 30) if raw.isdecimal() else min(2 ** attempt, 16)
+                await asyncio.sleep(delay)
+                continue
+            if response.status_code >= 400:
+                raise IntegrationError(f"Smartsheet request failed ({response.status_code}).")
+            return response.json()
+        raise IntegrationError("Smartsheet request limit exceeded.")
+
+    async def sheet_page(self, sheet_id: str, page: int) -> dict:
+        return await self.get(
+            f"sheets/{sheet_id}",
+            params={"page": page, "pageSize": SHEET_PAGE_SIZE, "level": 2, "include": "ownerInfo"},
+        )
+
+    async def sheet_permissions(self, sheet_id: str, sheet: dict) -> list[str]:
+        """Resolve direct, workspace and group shares to QuantOS email ACLs."""
+        emails = {sheet["owner"].strip().lower()} if sheet.get("owner") else set()
+        group_ids: set[str] = set()
+        for scope in ("ITEM", "WORKSPACE"):
+            key = None
+            while True:
+                params = {"assetType": "sheet", "assetId": sheet_id, "sharingInclude": scope}
+                if key:
+                    params["lastKey"] = key
+                result = await self.get("shares", params=params)
+                for share in result.get("items", []):
+                    if share.get("type") == "USER" and share.get("email"):
+                        emails.add(share["email"].strip().lower())
+                    elif share.get("type") == "GROUP" and share.get("groupId"):
+                        group_ids.add(str(share["groupId"]))
+                key = result.get("lastKey")
+                if not key:
+                    break
+        for group_id in group_ids:
+            group = await self.get(f"groups/{group_id}")
+            emails.update(member["email"].strip().lower() for member in group.get("members", []) if member.get("email"))
+        return sorted(PermissionTokens.email(email) for email in emails if email)
+
+
+@register(SourceEnum.smartsheet, SourceEnum.smartsheet_archive)
+class SmartsheetIntegration(SourceIntegrationInterface):
+    async def client(self, data: OnboardingData | None = None) -> SmartsheetClient:
+        if data is not None:
+            credentials = data if self.source == SourceEnum.smartsheet_archive else await self.with_company_app(data)
+            return SmartsheetClient(credentials)
+        credentials = await self.get_credentials()
+        if self.source != SourceEnum.smartsheet_archive:
+            credentials = await self.with_company_app(credentials)
+        return SmartsheetClient(credentials, on_refresh=self.persist_tokens)
+
+    async def test_connection(self, data: OnboardingData) -> None:
+        await (await self.client(data)).me()
+
+    async def list_tree(self, path: str = "") -> tuple[list[ResourceNode], bool]:
+        if path:
+            return [], False
+        client = await self.client()
+        sheets = []
+        page = 1
+        while True:
+            try:
+                result = await client.get("sheets", params={"page": page, "pageSize": 100})
+            except SheetUnavailable as exc:
+                raise AccessDenied("Smartsheet could not list this account's sheets.") from exc
+            sheets.extend(result.get("data", []))
+            if page >= result.get("totalPages", 1):
+                break
+            page += 1
+        return [
+            ResourceNode(name=sheet["name"], path=str(sheet["id"]), node_type="folder")
+            for sheet in sorted(sheets, key=lambda item: item["name"].casefold())
+        ], False
+
+    async def files_discovery(self) -> tuple[list[DiscoveredFile], dict]:
+        if self.source != SourceEnum.smartsheet_archive:
+            raise IntegrationError("Smartsheet indexing is configured by an administrator.")
+        credentials = await self.get_credentials()
+        if not (self.credentials or {}).get("is_active", True):
+            raise AccessDenied("Activate Smartsheet before syncing.")
+        selected = set(credentials.root_folders or [])
+        if any(not str(sheet_id).isdecimal() for sheet_id in selected):
+            raise IntegrationError("Select Smartsheet sheets from the browser.")
+
+        store = self.context.file_store
+        stored = await store.indexed_files(credential_id=self.credential_id, source=str(self.source)) if store and self.credential_id else {}
+        cursors = await self.load_sync_cursors()
+        versions = dict(cursors.get("sheet_versions") or {})
+        found: set[str] = set()
+        changed: list[DiscoveredFile] = []
+        client = await self.client()
+
+        for sheet_id in sorted(selected):
+            prefix = f"sheets/{sheet_id}/pages/"
+            old_refs = {ref for ref in stored if ref.startswith(prefix)}
+            sheet_found: set[str] = set()
+            sheet_changed: list[DiscoveredFile] = []
+            try:
+                before = (await client.get(f"sheets/{sheet_id}/version"))["version"]
+                first = await client.sheet_page(sheet_id, 1)
+                permissions = await client.sheet_permissions(sheet_id, first)
+                if not permissions:
+                    versions.pop(sheet_id, None)
+                    continue
+                if (versions.get(sheet_id) == before and old_refs
+                        and all(getattr(stored[ref], "status", None) == "success" for ref in old_refs)):
+                    found.update(old_refs)
+                    for ref in old_refs:
+                        if sorted(stored[ref].permissions) != permissions:
+                            changed.append(DiscoveredFile(
+                                name=f"Smartsheet {sheet_id}.md", reference=ref,
+                                permissions=permissions, change_kind=ChangeKind.PERMISSIONS_CHANGED,
+                            ))
+                    continue
+                total_pages = max(1, math.ceil(first.get("totalRowCount", len(first.get("rows", []))) / SHEET_PAGE_SIZE))
+                for page_number in range(1, total_pages + 1):
+                    sheet = first if page_number == 1 else await client.sheet_page(sheet_id, page_number)
+                    if not sheet.get("rows"):
+                        continue
+                    ref = f"{prefix}{page_number}"
+                    sheet_found.add(ref)
+                    body = _row_document(sheet).encode("utf-8")
+                    digest = hashlib.sha256(body).hexdigest()
+                    previous = stored.get(ref)
+                    kind = (classify_change(
+                        stored_modified_at=None, stored_hash=previous.content_hash,
+                        stored_perms=previous.permissions, content_hash=digest,
+                        source_modified_at=None, source_perms=permissions,
+                    ) if previous else ChangeKind.ADDED)
+                    if previous and getattr(previous, "status", None) != "success":
+                        kind = ChangeKind.UPDATED
+                    if kind:
+                        sheet_changed.append(DiscoveredFile(
+                            name=f"{sheet.get('name') or sheet_id} - page {page_number}.md",
+                            reference=ref, permissions=permissions, content_hash=digest,
+                            file_size=len(body), mime_type="text/markdown", change_kind=kind,
+                        ))
+                after = (await client.get(f"sheets/{sheet_id}/version"))["version"]
+                if before != after:
+                    raise IntegrationError("Smartsheet changed during sync. Try again.")
+            except SheetUnavailable:
+                versions.pop(sheet_id, None)
+                continue
+            found.update(sheet_found)
+            changed.extend(sheet_changed)
+            versions[sheet_id] = after
+
+        for ref in stored.keys() - found:
+            changed.append(DiscoveredFile(name="", reference=ref, change_kind=ChangeKind.REMOVED))
+        for sheet_id in set(versions) - selected:
+            versions.pop(sheet_id, None)
+        return changed, {"sheet_versions": versions}
+
+    async def get_files_from_path(self, file_path: str, metadata=None, config=None, *args, **kwargs):
+        if self.source != SourceEnum.smartsheet_archive:
+            raise AccessDenied("Smartsheet indexing is configured by an administrator.")
+        match = _REFERENCE.fullmatch(file_path)
+        if not match:
+            raise ValueError("Invalid Smartsheet page reference")
+        sheet_id, page = match.groups()
+        credentials = await self.get_credentials()
+        if not (self.credentials or {}).get("is_active", True):
+            raise AccessDenied("Smartsheet is inactive.")
+        if sheet_id not in (credentials.root_folders or []):
+            raise AccessDenied("This Smartsheet sheet is not selected for sync.")
+        sheet = await (await self.client()).sheet_page(sheet_id, int(page))
+        if not sheet.get("rows"):
+            return None
+        return io.BytesIO(_row_document(sheet).encode("utf-8"))
+
+
+__all__ = [
+    "DEFAULT_API_BASE", "REGIONS", "SmartsheetClient", "SmartsheetIntegration",
+    "exchange_token", "region_urls",
+]
