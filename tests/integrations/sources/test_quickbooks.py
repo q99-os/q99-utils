@@ -1,0 +1,143 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+
+from q99_utils.integrations.core.exceptions import AppCredentialExpired, IntegrationError
+from q99_utils.integrations.sources.quickbooks import QuickBooksClient, authorization_url, exchange_code
+
+
+def client(http, persist):
+    return QuickBooksClient(
+        http, realm_id="123", environment="sandbox", client_id="app", client_secret="secret",
+        access_token="old", refresh_token="old-refresh", persist_tokens=persist,
+    )
+
+
+def test_authorization_url_has_accounting_scope_and_csrf_state():
+    url = authorization_url(client_id="app", redirect_uri="https://quantos.test/callback", state="nonce")
+    parsed = urlparse(url)
+    assert parsed.netloc == "appcenter.intuit.com"
+    assert parse_qs(parsed.query) == {
+        "client_id": ["app"], "response_type": ["code"],
+        "scope": ["com.intuit.quickbooks.accounting"],
+        "redirect_uri": ["https://quantos.test/callback"], "state": ["nonce"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_exchange_code_uses_basic_auth_and_returns_rotatable_tokens():
+    def respond(request):
+        assert request.url.path.endswith("/tokens/bearer")
+        assert request.headers["Authorization"].startswith("Basic ")
+        assert b"grant_type=authorization_code" in request.content
+        return httpx.Response(200, json={"access_token": "access", "refresh_token": "refresh"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        tokens = await exchange_code(
+            http, client_id="app", client_secret="secret", code="code",
+            redirect_uri="https://quantos.test/callback",
+        )
+    assert tokens == {"access_token": "access", "refresh_token": "refresh"}
+
+
+@pytest.mark.asyncio
+async def test_query_pages_are_bounded_and_use_the_selected_company():
+    queries = []
+
+    def respond(request):
+        assert request.url.path == "/v3/company/123/query"
+        query = request.url.params["query"]
+        queries.append(query)
+        rows = [{"Id": "1"}, {"Id": "2"}] if "STARTPOSITION 1" in query else [{"Id": "3"}]
+        return httpx.Response(200, json={"QueryResponse": {"Invoice": rows}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        qb = client(http, lambda *_: None)
+        pages = [page async for page in qb.query_pages("Invoice", limit=2)]
+        assert [row["Id"] for page in pages for row in page] == ["1", "2", "3"]
+    assert queries == [
+        "SELECT * FROM Invoice STARTPOSITION 1 MAXRESULTS 2",
+        "SELECT * FROM Invoice STARTPOSITION 3 MAXRESULTS 2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_refresh_persists_rotated_pair_before_retry():
+    saved = []
+    refreshes = 0
+
+    async def persist(access, refresh):
+        saved.append((access, refresh))
+
+    def respond(request):
+        nonlocal refreshes
+        if request.url.path.endswith("/tokens/bearer"):
+            refreshes += 1
+            assert request.headers["Authorization"].startswith("Basic ")
+            return httpx.Response(200, json={"access_token": "new", "refresh_token": "new-refresh"})
+        if request.headers["Authorization"] == "Bearer old":
+            return httpx.Response(401)
+        assert saved == [("new", "new-refresh")]
+        return httpx.Response(200, json={"CompanyInfo": {"Id": "123"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        qb = client(http, persist)
+        await asyncio.gather(qb.company_info(), qb.company_info())
+        assert qb.refresh_token == "new-refresh"
+    assert refreshes == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_app_is_distinct_from_expired_company_grant():
+    def respond(request):
+        if request.url.path.endswith("/tokens/bearer"):
+            return httpx.Response(400, json={"error": "invalid_client"})
+        return httpx.Response(401)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(AppCredentialExpired):
+            await client(http, lambda *_: None).company_info()
+
+
+@pytest.mark.asyncio
+async def test_wrong_company_and_faults_are_rejected():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"CompanyInfo": {"Id": "other"}})
+    )) as http:
+        with pytest.raises(IntegrationError, match="wrong company"):
+            await client(http, lambda *_: None).company_info()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"QueryResponse": {"Fault": {"Error": []}}})
+    )) as http:
+        with pytest.raises(IntegrationError, match="could not complete"):
+            await client(http, lambda *_: None).query_page("Customer")
+
+
+@pytest.mark.asyncio
+async def test_record_read_checks_entity_and_id():
+    def respond(request):
+        assert request.url.path == "/v3/company/123/invoice/42"
+        return httpx.Response(200, json={"Invoice": {"Id": "42", "TotalAmt": 7}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        qb = client(http, lambda *_: None)
+        assert (await qb.record("Invoice", "42"))["TotalAmt"] == 7
+        with pytest.raises(ValueError):
+            await qb.record("Invoice", "../companyinfo/123")
+
+
+@pytest.mark.asyncio
+async def test_untrusted_query_names_and_expired_cdc_window_never_make_requests():
+    def fail(_):
+        pytest.fail("Invalid input reached QuickBooks")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as http:
+        qb = client(http, lambda *_: None)
+        with pytest.raises(ValueError):
+            await qb.query_page("Invoice; DELETE")
+        with pytest.raises(ValueError):
+            await qb.changes(["Invoice"], since=datetime.now(timezone.utc) - timedelta(days=31))
