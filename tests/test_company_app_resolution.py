@@ -139,4 +139,4 @@ async def test_smartsheet_uses_company_region_for_its_oauth_app():
     resolved = await _integration(provider, source=SourceEnum.smartsheet).with_company_app(stored)
 
     assert resolved.api_base == "https://api.smartsheet.eu/2.0"
-    assert provider.asked == ["smartsheet_oauth_app"]
+    assert provider.asked == ["smartsheet_archive"]

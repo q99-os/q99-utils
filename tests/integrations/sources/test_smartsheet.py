@@ -16,7 +16,7 @@ from q99_utils.models import OnboardingData
 
 def _credentials():
     return OnboardingData(
-        source=SourceEnum.smartsheet_oauth_app,
+        source=SourceEnum.smartsheet_archive,
         integration_type=IntegrationTypeEnum.file_system,
         api_key="old-access",
         refresh_token="old-refresh",
@@ -85,7 +85,7 @@ def _indexer(*, roots, indexed=None, versions=None):
     um = AsyncMock()
     store = SimpleNamespace(indexed_files=AsyncMock(return_value=indexed or {}))
     integration = smartsheet.SmartsheetIntegration(
-        SourceEnum.smartsheet_oauth_app, um_sdk=um, context=IntegrationContext(file_store=store)
+        SourceEnum.smartsheet_archive, um_sdk=um, context=IntegrationContext(file_store=store)
     )
     integration.credential_id = "credential-1"
 

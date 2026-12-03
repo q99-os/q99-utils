@@ -225,14 +225,14 @@ class SmartsheetClient:
         return sorted(PermissionTokens.email(email) for email in emails if email)
 
 
-@register(SourceEnum.smartsheet, SourceEnum.smartsheet_oauth_app)
+@register(SourceEnum.smartsheet, SourceEnum.smartsheet_archive)
 class SmartsheetIntegration(SourceIntegrationInterface):
     async def client(self, data: OnboardingData | None = None) -> SmartsheetClient:
         if data is not None:
-            credentials = data if self.source == SourceEnum.smartsheet_oauth_app else await self.with_company_app(data)
+            credentials = data if self.source == SourceEnum.smartsheet_archive else await self.with_company_app(data)
             return SmartsheetClient(credentials)
         credentials = await self.get_credentials()
-        if self.source != SourceEnum.smartsheet_oauth_app:
+        if self.source != SourceEnum.smartsheet_archive:
             credentials = await self.with_company_app(credentials)
         return SmartsheetClient(credentials, on_refresh=self.persist_tokens)
 
@@ -260,7 +260,7 @@ class SmartsheetIntegration(SourceIntegrationInterface):
         ], False
 
     async def files_discovery(self) -> tuple[list[DiscoveredFile], dict]:
-        if self.source != SourceEnum.smartsheet_oauth_app:
+        if self.source != SourceEnum.smartsheet_archive:
             raise IntegrationError("Smartsheet indexing is configured by an administrator.")
         credentials = await self.get_credentials()
         if not (self.credentials or {}).get("is_active", True):
@@ -339,7 +339,7 @@ class SmartsheetIntegration(SourceIntegrationInterface):
         return changed, {"sheet_versions": versions}
 
     async def get_files_from_path(self, file_path: str, metadata=None, config=None, *args, **kwargs):
-        if self.source != SourceEnum.smartsheet_oauth_app:
+        if self.source != SourceEnum.smartsheet_archive:
             raise AccessDenied("Smartsheet indexing is configured by an administrator.")
         match = _REFERENCE.fullmatch(file_path)
         if not match:

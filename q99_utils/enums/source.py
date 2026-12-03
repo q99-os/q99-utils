@@ -40,7 +40,7 @@ class SourceEnum(StrEnum):
     google_sso = "google_sso"
     google_oauth_app = "google_oauth_app"
     microsoft_oauth_app = "microsoft_oauth_app"
-    smartsheet_oauth_app = "smartsheet_oauth_app"
+    smartsheet_archive = "smartsheet_archive"
     # Dedicated company mailboxes whose attachments are ingested. Separate from
     # gmail/outlook, which are each user's own send-only mail.
     outlook_mailbox = "outlook_mailbox"
