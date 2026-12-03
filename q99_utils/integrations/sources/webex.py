@@ -11,13 +11,29 @@ from q99_utils.models import OnboardingData
 
 
 class WebexMessagingClient(WebexClient):
-    async def rooms(self, limit: int = 50) -> list[dict[str, Any]]:
-        payload = await self._json("/rooms", params={"max": max(1, min(limit, 100))})
-        return [
-            {"id": room["id"], "name": room.get("title") or "Untitled space"}
-            for room in payload.get("items", [])
-            if room.get("id")
-        ]
+    async def rooms(self, limit: int | None = None) -> list[dict[str, Any]]:
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be positive.")
+        spaces: list[dict[str, Any]] = []
+        next_url = None
+        while True:
+            response = await self._request(
+                "" if next_url else "/rooms", absolute_url=next_url,
+                params=None if next_url else {"max": min(limit or 100, 100)},
+            )
+            payload = response.json()
+            items = payload.get("items") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                raise IntegrationError("Webex returned an invalid spaces list.")
+            spaces.extend(
+                {"id": room["id"], "name": room.get("title") or "Untitled space"}
+                for room in items if isinstance(room, dict) and room.get("id")
+            )
+            if limit is not None and len(spaces) >= limit:
+                return spaces[:limit]
+            next_url = (response.links.get("next") or {}).get("url")
+            if not next_url:
+                return spaces
 
     async def messages(self, room_id: str, limit: int = 20) -> list[dict[str, Any]]:
         if not room_id:
@@ -36,27 +52,6 @@ class WebexMessagingClient(WebexClient):
             if message.get("id") and message.get("text")
         ]
 
-    async def send(
-        self, text: str, *, room_id: str | None = None, email: str | None = None
-    ) -> dict[str, Any]:
-        body = (text or "").strip()
-        room_id = (room_id or "").strip()
-        email = (email or "").strip()
-        if not body:
-            raise ValueError("The Webex message is empty.")
-        if bool(room_id) == bool(email):
-            raise ValueError("Choose one Webex space or one recipient email.")
-        target = {"roomId": room_id} if room_id else {"toPersonEmail": email}
-        response = await self._request("/messages", method="POST", json_body={**target, "text": body})
-        try:
-            payload = response.json()
-            if not isinstance(payload, dict):
-                raise ValueError
-        except ValueError as exc:
-            raise IntegrationError("Webex returned an invalid message response.") from exc
-        return {"id": payload.get("id"), "room_id": payload.get("roomId")}
-
-
 @register(SourceEnum.webex)
 class WebexIntegration(SourceIntegrationInterface):
     async def client(self, data: OnboardingData | None = None) -> WebexMessagingClient:
@@ -66,7 +61,7 @@ class WebexIntegration(SourceIntegrationInterface):
         return WebexMessagingClient(
             credentials,
             on_refresh=self.persist_tokens,
-            reload_credentials=self.get_credentials,
+            reload_credentials=self.reload_with_company_app,
             source="webex",
         )
 

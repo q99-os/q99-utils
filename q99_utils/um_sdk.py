@@ -11,11 +11,17 @@ from q99_utils.models import (
 )
 
 class UserManagerSDK:
-    def __init__(self, access_token: str | None = None, *, api_key: str | None = None) -> None:
+    def __init__(
+        self, access_token: str | None = None, *, api_key: str | None = None,
+        delegated_user_token: str | None = None,
+    ) -> None:
         if access_token and api_key:
             raise ValueError("Pass either access_token or api_key, not both")
+        if delegated_user_token and not api_key:
+            raise ValueError("A delegated user token requires a service API key")
         self.access_token = access_token
         self.api_key = api_key
+        self.delegated_user_token = delegated_user_token
         self.agent: str | None = None
         self.engine_key: str | None = None
         self._client = httpx.AsyncClient(timeout=30.0)
@@ -42,6 +48,8 @@ class UserManagerSDK:
             headers["Authorization"] = self.access_token
         elif self.api_key:
             headers["Authorization"] = f"Api-Key {self.api_key}"
+        if self.delegated_user_token:
+            headers["X-Delegated-User-Token"] = self.delegated_user_token
         if self.agent:
             headers["X-Q99-Agent"] = self.agent
             if self.access_token and self.engine_key:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
@@ -46,19 +47,26 @@ class WebexClient:
         creds = self.credentials
         if not (creds.refresh_token and creds.client_id and creds.client_secret):
             raise CredentialExpired("Reconnect Webex to continue.", source=self.source)
-        try:
-            async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-                response = await client.post(
-                    f"{WEBEX_API}/access_token",
-                    data={
-                        "grant_type": "refresh_token",
-                        "client_id": creds.client_id,
-                        "client_secret": creds.client_secret,
-                        "refresh_token": creds.refresh_token,
-                    },
-                )
-        except httpx.HTTPError as exc:
-            raise IntegrationError("Webex token refresh is unavailable.") from exc
+        for attempt in range(4):
+            try:
+                async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+                    response = await client.post(
+                        f"{WEBEX_API}/access_token",
+                        data={
+                            "grant_type": "refresh_token",
+                            "client_id": creds.client_id,
+                            "client_secret": creds.client_secret,
+                            "refresh_token": creds.refresh_token,
+                        },
+                    )
+            except httpx.HTTPError as exc:
+                raise IntegrationError("Webex token refresh is unavailable.") from exc
+            if (response.status_code == 429 or response.status_code >= 500) and attempt < 3:
+                retry_after = response.headers.get("Retry-After", "")
+                delay = min(float(retry_after), 8.0) if retry_after.isdecimal() else min(2 ** attempt, 8)
+                await asyncio.sleep(delay)
+                continue
+            break
         if response.status_code >= 400:
             try:
                 error = response.json().get("error")
@@ -69,12 +77,14 @@ class WebexClient:
                     "The Webex application credentials must be updated by an administrator.",
                     source=self.source,
                 )
-            if error == "invalid_grant" and self.reload_credentials:
-                latest = await self.reload_credentials()
-                if latest.refresh_token != creds.refresh_token and latest.api_key:
-                    self.credentials = latest
-                    return
-            raise CredentialExpired("Reconnect Webex to continue.", source=self.source)
+            if error == "invalid_grant":
+                if self.reload_credentials:
+                    latest = await self.reload_credentials()
+                    if latest.refresh_token != creds.refresh_token and latest.api_key:
+                        self.credentials = latest
+                        return
+                raise CredentialExpired("Reconnect Webex to continue.", source=self.source)
+            raise IntegrationError(f"Webex token refresh failed ({response.status_code}).")
         try:
             tokens = response.json()
             access_token = tokens["access_token"]
@@ -116,7 +126,7 @@ class WebexClient:
         host, path = parsed.netloc, parsed.path
         if host in {"webexapis.com", "integration.webexapis.com"} and path.startswith("/v1/contents/"):
             return "content"
-        if host == "webexapis.com" and path in {"/v1/events", "/v1/memberships"}:
+        if host == "webexapis.com" and path in {"/v1/events", "/v1/memberships", "/v1/rooms", "/v1/meetingTranscripts"}:
             return "page"
         if host == "webexapis.com" and path.startswith("/v1/meetingTranscripts/") and path.endswith("/download"):
             return "transcript"
@@ -127,14 +137,14 @@ class WebexClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
-        json_body: dict[str, Any] | None = None,
         absolute_url: str | None = None,
         method: str = "GET",
     ) -> httpx.Response:
         url = absolute_url or f"{WEBEX_API}{path}"
         if absolute_url and self._url_kind(url) != {"HEAD": "content", "GET": "page"}.get(method):
             raise ValueError("Only supported Webex API links are accepted.")
-        for attempt in range(2):
+        refreshed = False
+        for attempt in range(4):
             if not self.credentials.api_key:
                 await self._refresh()
             try:
@@ -142,13 +152,18 @@ class WebexClient:
                     response = await client.request(
                         method, url,
                         params=params,
-                        json=json_body,
                         headers={"Authorization": f"Bearer {self.credentials.api_key}"},
                     )
             except httpx.HTTPError as exc:
                 raise IntegrationError("Webex is unavailable. Try again later.") from exc
-            if response.status_code == 401 and attempt == 0:
+            if response.status_code == 401 and not refreshed:
+                refreshed = True
                 await self._refresh()
+                continue
+            if (response.status_code == 429 or response.status_code >= 500) and attempt < 3:
+                retry_after = response.headers.get("Retry-After", "")
+                delay = min(float(retry_after), 8.0) if retry_after.isdecimal() else min(2 ** attempt, 8)
+                await asyncio.sleep(delay)
                 continue
             self._check_status(response.status_code)
             return response
@@ -158,7 +173,8 @@ class WebexClient:
         """Read a provider content link with a hard byte cap and no redirects."""
         if self._url_kind(url) not in {"content", "transcript"}:
             raise ValueError("Only Webex content links are accepted.")
-        for attempt in range(2):
+        refreshed = False
+        for attempt in range(4):
             if not self.credentials.api_key:
                 await self._refresh()
             try:
@@ -167,8 +183,14 @@ class WebexClient:
                         "GET", url,
                         headers={"Authorization": f"Bearer {self.credentials.api_key}"},
                     ) as response:
-                        if response.status_code == 401 and attempt == 0:
+                        if response.status_code == 401 and not refreshed:
+                            refreshed = True
                             await self._refresh()
+                            continue
+                        if (response.status_code == 429 or response.status_code >= 500) and attempt < 3:
+                            retry_after = response.headers.get("Retry-After", "")
+                            delay = min(float(retry_after), 8.0) if retry_after.isdecimal() else min(2 ** attempt, 8)
+                            await asyncio.sleep(delay)
                             continue
                         self._check_status(response.status_code, download=True)
                         content = bytearray()

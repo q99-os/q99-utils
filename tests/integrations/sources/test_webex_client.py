@@ -109,6 +109,43 @@ async def test_refresh_uses_rotated_tokens_saved_by_another_worker(install_trans
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status,error", [
+    (429, "rate_limited"), (500, "server_error"), (503, "invalid_request"),
+])
+async def test_temporary_refresh_failure_does_not_expire_connection(
+    install_transport, credentials, status, error, monkeypatch,
+):
+    monkeypatch.setattr("q99_utils.integrations.sources.webex_client.asyncio.sleep", AsyncMock())
+    install_transport(lambda request: httpx.Response(status, json={"error": error}))
+    credentials.api_key = None
+
+    with pytest.raises(IntegrationError, match="token refresh failed"):
+        await WebexClient(credentials)._json("/events")
+
+
+@pytest.mark.asyncio
+async def test_throttled_refresh_retries_before_requiring_reconnect(install_transport, credentials, monkeypatch):
+    calls = 0
+
+    def respond(request):
+        nonlocal calls
+        if request.url.path == "/v1/access_token":
+            calls += 1
+            return (httpx.Response(429, headers={"Retry-After": "1"}) if calls == 1
+                    else httpx.Response(200, json={"access_token": "new-access"}))
+        return httpx.Response(200, json={"items": []})
+
+    install_transport(respond)
+    wait = AsyncMock()
+    monkeypatch.setattr("q99_utils.integrations.sources.webex_client.asyncio.sleep", wait)
+    credentials.api_key = None
+
+    assert await WebexClient(credentials)._json("/events") == {"items": []}
+    assert calls == 2
+    wait.assert_awaited_once_with(1.0)
+
+
+@pytest.mark.asyncio
 async def test_external_content_links_are_rejected_before_network(install_transport, credentials):
     requests = []
     install_transport(lambda request: requests.append(request) or httpx.Response(200))
