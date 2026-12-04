@@ -26,6 +26,10 @@ _ALLOWED_SCOPES = frozenset({
 })
 
 
+class TokenRejected(ValueError):
+    """Zoho rejected this user's refresh grant; the user must reconnect."""
+
+
 def server_url(value: str | None) -> str:
     """Accept only Zoho-hosted Streamable HTTP endpoints; never an arbitrary URL."""
     parsed = urlparse(value or "")
@@ -132,11 +136,11 @@ async def refresh_token(http: httpx.AsyncClient, oauth: OAuthServer, *, client_i
         "grant_type": "refresh_token", "client_id": client_id,
         "refresh_token": refresh, "resource": oauth.resource,
     })
-    if response.status_code == 429 or response.status_code >= 500:
+    if response.status_code >= 400 and response.status_code not in (400, 401, 403):
         response.raise_for_status()
     if response.status_code >= 400:
-        raise ValueError("Reconnect Zoho CRM to renew the MCP access.")
+        raise TokenRejected("Reconnect Zoho CRM to renew the MCP access.")
     tokens = response.json()
-    if not tokens.get("access_token"):
+    if not isinstance(tokens, dict) or not tokens.get("access_token"):
         raise ValueError("Zoho MCP did not return an access token.")
     return tokens
