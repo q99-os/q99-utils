@@ -3,7 +3,7 @@
 import httpx
 import pytest
 
-from q99_utils.integrations.sources.zoho_mcp import authorization_url, discover, server_url
+from q99_utils.integrations.sources.zoho_mcp import OAuthServer, authorization_url, discover, refresh_token, server_url
 
 
 URL = "https://sample-123.zohomcp.com/mcp/server-key/message"
@@ -67,3 +67,15 @@ async def test_rejects_metadata_that_redirects_oauth_to_another_host():
     async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as http:
         with pytest.raises(ValueError, match="unsupported OAuth endpoint"):
             await discover(http, URL)
+
+
+@pytest.mark.parametrize("status,exception", [
+    (400, ValueError), (429, httpx.HTTPStatusError), (503, httpx.HTTPStatusError),
+])
+async def test_refresh_distinguishes_rejected_grants_from_transient_failures(status, exception):
+    oauth = OAuthServer(URL, "https://mcp.zoho.com/oauth", "https://mcp.zoho.com/token",
+                        "https://mcp.zoho.com/register", "ZohoMCP.tool.execute")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(status, json={"error": "provider_error"}))) as http:
+        with pytest.raises(exception):
+            await refresh_token(http, oauth, client_id="client", refresh="refresh")

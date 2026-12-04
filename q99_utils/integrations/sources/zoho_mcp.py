@@ -132,6 +132,8 @@ async def refresh_token(http: httpx.AsyncClient, oauth: OAuthServer, *, client_i
         "grant_type": "refresh_token", "client_id": client_id,
         "refresh_token": refresh, "resource": oauth.resource,
     })
+    if response.status_code == 429 or response.status_code >= 500:
+        response.raise_for_status()
     if response.status_code >= 400:
         raise ValueError("Reconnect Zoho CRM to renew the MCP access.")
     tokens = response.json()
