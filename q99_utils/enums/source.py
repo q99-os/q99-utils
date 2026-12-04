@@ -30,6 +30,8 @@ class SourceEnum(StrEnum):
     mirico = "mirico"
     datawell = "datawell"
     wellprod = "wellprod"
+    zoho_crm = "zoho_crm"
+    zoho_crm_archive = "zoho_crm_archive"
     # LLM sources named as litellm's providers: a client's own LiteLLM proxy, and Claude on Azure AI Foundry.
     litellm_proxy = "litellm_proxy"
     azure_ai = "azure_ai"
