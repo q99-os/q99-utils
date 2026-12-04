@@ -26,10 +26,11 @@ def credentials():
 
 def test_oauth_is_scoped_and_hosts_are_allowlisted():
     url = authorization_url(accounts_url="https://accounts.zoho.com", client_id="app",
-                            redirect_uri="https://quantos.test/callback", state="nonce", personal=True)
+                            redirect_uri="https://quantos.test/callback", state="nonce")
     params = parse_qs(urlparse(url).query)
     assert params["state"] == ["nonce"]
-    assert "ZohoCRM.modules.contacts.UPDATE" in params["scope"][0]
+    assert "ZohoCRM.modules.contacts.READ" in params["scope"][0]
+    assert "ZohoCRM.modules.contacts.UPDATE" not in params["scope"][0]
     with pytest.raises(ValueError):
         accounts_host("https://attacker.example")
     with pytest.raises(ValueError):
@@ -121,21 +122,11 @@ async def test_company_discovery_indexes_records_for_admin_only():
 
 
 @pytest.mark.asyncio
-async def test_personal_write_rejects_unlisted_fields():
-    calls = []
-
-    def respond(request):
-        calls.append(request)
-        return httpx.Response(200, json={"data": [{"code": "SUCCESS", "details": {"id": "42"}}]})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        client = ZohoCrmClient(http, credentials(), lambda *_: asyncio.sleep(0))
-        with pytest.raises(ValueError, match="supported"):
-            await client.create_record("Contacts", {"$approved": True})
-        assert calls == []
-        result = await client.create_record("Contacts", {"Last_Name": "García"})
-    assert result["details"]["id"] == "42"
-    assert calls[0].url.path == "/crm/v8/Contacts"
+async def test_personal_credentials_cannot_use_legacy_rest_client():
+    integration = ZohoCrmIntegration(SourceEnum.zoho_crm, AsyncMock())
+    with pytest.raises(AccessDenied, match="official MCP"):
+        async with integration.session():
+            pass
 
 
 @pytest.mark.asyncio

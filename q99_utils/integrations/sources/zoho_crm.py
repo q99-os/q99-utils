@@ -31,7 +31,6 @@ ACCOUNTS_HOSTS = frozenset({
     "https://accounts.zoho.jp", "https://accounts.zohocloud.ca",
     "https://accounts.zoho.sa", "https://accounts.zoho.uk",
 })
-MODULES = frozenset({"Accounts", "Contacts", "Deals", "Leads"})
 LIST_FIELDS = {
     "Accounts": "Account_Name,Phone,Website,Description,Owner,Modified_Time",
     "Contacts": "First_Name,Last_Name,Email,Phone,Account_Name,Owner,Modified_Time,Description",
@@ -39,21 +38,9 @@ LIST_FIELDS = {
     "Leads": "First_Name,Last_Name,Email,Phone,Company,Lead_Status,Owner,Modified_Time,Description",
     "Notes": "Note_Title,Note_Content,Parent_Id,Owner,Modified_Time",
 }
-WRITABLE_FIELDS = {
-    "Accounts": frozenset({"Account_Name", "Phone", "Website", "Description"}),
-    "Contacts": frozenset({"First_Name", "Last_Name", "Email", "Phone", "Description", "Account_Name"}),
-    "Deals": frozenset({"Deal_Name", "Amount", "Stage", "Closing_Date", "Description", "Account_Name"}),
-    "Leads": frozenset({"First_Name", "Last_Name", "Email", "Phone", "Company", "Lead_Status", "Description"}),
-}
 READ_SCOPES = ",".join([
     "ZohoCRM.org.READ",
     *(f"ZohoCRM.modules.{module}.READ" for module in ("accounts", "contacts", "deals", "leads", "notes")),
-])
-PERSONAL_SCOPES = ",".join([
-    READ_SCOPES, "ZohoSearch.securesearch.READ",
-    *(f"ZohoCRM.modules.{module}.{operation}"
-      for module in ("accounts", "contacts", "deals", "leads", "notes")
-      for operation in ("CREATE", "UPDATE")),
 ])
 
 
@@ -75,13 +62,13 @@ def api_host(value: str) -> str:
 
 
 def authorization_url(*, accounts_url: str, client_id: str, redirect_uri: str,
-                      state: str, personal: bool = False) -> str:
+                      state: str) -> str:
     host = accounts_host(accounts_url)
     if not all((client_id, redirect_uri, state)):
         raise ValueError("Zoho OAuth requires an app, callback and state.")
     return f"{host}/oauth/v2/auth?{urlencode({
         'client_id': client_id, 'response_type': 'code', 'redirect_uri': redirect_uri,
-        'scope': PERSONAL_SCOPES if personal else READ_SCOPES,
+        'scope': READ_SCOPES,
         'access_type': 'offline', 'state': state, 'prompt': 'consent',
     })}"
 
@@ -144,14 +131,13 @@ class ZohoCrmClient:
             await self.persist_access(access)
             self.credentials.api_key = access
 
-    async def request(self, method: str, path: str, *, params: dict | None = None,
-                      payload: dict | None = None) -> dict:
-        if method not in {"GET", "POST", "PUT"} or not re.fullmatch(r"[A-Za-z0-9_/$-]+", path):
+    async def request(self, path: str, *, params: dict | None = None) -> dict:
+        if not re.fullmatch(r"[A-Za-z0-9_/$-]+", path):
             raise ValueError("Invalid Zoho CRM request.")
         for attempt in range(2):
             token = self.credentials.api_key
-            response = await self.http.request(
-                method, f"{self.api_base}/crm/v8/{path}", params=params, json=payload,
+            response = await self.http.get(
+                f"{self.api_base}/crm/v8/{path}", params=params,
                 headers={"Authorization": f"Zoho-oauthtoken {token}", "Accept": "application/json"},
             )
             if response.status_code == 401:
@@ -184,7 +170,7 @@ class ZohoCrmClient:
         raise AssertionError("unreachable")
 
     async def organization(self) -> dict:
-        result = await self.request("GET", "org")
+        result = await self.request("org")
         organizations = result.get("org") or []
         if len(organizations) != 1 or not organizations[0].get("id"):
             raise IntegrationError("Zoho CRM did not identify one organization.")
@@ -200,7 +186,7 @@ class ZohoCrmClient:
             params["page_token"] = page_token
         else:
             params["page"] = page
-        return await self.request("GET", module, params=params)
+        return await self.request(module, params=params)
 
     async def iter_records(self, module: str) -> AsyncIterator[list[dict]]:
         token = None
@@ -223,94 +209,20 @@ class ZohoCrmClient:
     async def record(self, module: str, record_id: str) -> dict:
         if module not in LIST_FIELDS or not re.fullmatch(r"[0-9]+", record_id):
             raise ValueError("Invalid Zoho CRM record reference.")
-        result = await self.request("GET", f"{module}/{record_id}")
+        result = await self.request(f"{module}/{record_id}")
         records = result.get("data") or []
         if len(records) != 1 or str(records[0].get("id")) != record_id:
             raise IntegrationError("Zoho CRM returned the wrong record.")
         return records[0]
-
-    async def search(self, module: str, word: str, *, page: int = 1, per_page: int = 100) -> dict:
-        if module not in MODULES or not isinstance(word, str) or not 1 <= len(word.strip()) <= 120:
-            raise ValueError("Choose a module and a search term.")
-        if type(page) is not int or not 1 <= page <= 10 or type(per_page) is not int or not 1 <= per_page <= 200:
-            raise ValueError("Choose a page within Zoho CRM's search limit.")
-        return await self.request("GET", f"{module}/search", params={
-            "word": word.strip(), "page": page, "per_page": per_page,
-        })
-
-    async def notes(self, module: str, record_id: str, *, page: int = 1) -> dict:
-        if module not in MODULES or not re.fullmatch(r"[0-9]+", record_id):
-            raise ValueError("Invalid Zoho CRM parent record.")
-        if type(page) is not int or page < 1 or page > 10:
-            raise ValueError("Choose a note page from 1 to 10.")
-        return await self.request("GET", f"{module}/{record_id}/Notes", params={
-            "fields": LIST_FIELDS["Notes"], "page": page, "per_page": 200,
-        })
-
-    @staticmethod
-    def _write_fields(module: str, fields: dict) -> dict:
-        if (module not in WRITABLE_FIELDS or not isinstance(fields, dict) or not fields
-                or set(fields) - WRITABLE_FIELDS[module]
-                or len(json.dumps(fields, ensure_ascii=False)) > 16000):
-            raise ValueError("Choose supported Zoho CRM fields to write.")
-        return fields
-
-    @staticmethod
-    def _write_result(result: dict) -> dict:
-        rows = result.get("data") or []
-        if (len(rows) != 1 or rows[0].get("code") != "SUCCESS"
-                or not (rows[0].get("details") or {}).get("id")):
-            raise IntegrationError("Zoho CRM did not confirm the change.")
-        return rows[0]
-
-    async def create_record(self, module: str, fields: dict) -> dict:
-        payload = {"data": [self._write_fields(module, fields)]}
-        return self._write_result(await self.request("POST", module, payload=payload))
-
-    async def update_record(self, module: str, record_id: str, fields: dict) -> dict:
-        if not re.fullmatch(r"[0-9]+", record_id):
-            raise ValueError("Invalid Zoho CRM record ID.")
-        payload = {"data": [self._write_fields(module, fields)]}
-        return self._write_result(await self.request("PUT", f"{module}/{record_id}", payload=payload))
-
-    async def create_note(self, module: str, record_id: str, content: str,
-                          title: str | None = None) -> dict:
-        if module not in MODULES or not re.fullmatch(r"[0-9]+", record_id):
-            raise ValueError("Invalid Zoho CRM parent record.")
-        if not isinstance(content, str) or not content.strip() or len(content) > 32000:
-            raise ValueError("A Zoho CRM note needs content.")
-        note = {"Note_Content": content.strip()}
-        if title:
-            note["Note_Title"] = title[:255]
-        return self._write_result(await self.request(
-            "POST", f"{module}/{record_id}/Notes", payload={"data": [note]},
-        ))
-
-    async def update_note(self, note_id: str, *, content: str | None = None,
-                          title: str | None = None) -> dict:
-        if not re.fullmatch(r"[0-9]+", note_id) or (content is None and title is None):
-            raise ValueError("Provide a Zoho CRM note and a field to update.")
-        note: dict = {}
-        if content is not None:
-            if not content.strip() or len(content) > 32000:
-                raise ValueError("A Zoho CRM note needs content.")
-            note["Note_Content"] = content.strip()
-        if title is not None:
-            if not title.strip() or len(title) > 255:
-                raise ValueError("Invalid Zoho CRM note title.")
-            note["Note_Title"] = title.strip()
-        return self._write_result(await self.request(
-            "PUT", f"Notes/{note_id}", payload={"data": [note]},
-        ))
 
 
 @register(SourceEnum.zoho_crm, SourceEnum.zoho_crm_archive)
 class ZohoCrmIntegration(SourceIntegrationInterface):
     @asynccontextmanager
     async def session(self, data: OnboardingData | None = None) -> AsyncIterator[ZohoCrmClient]:
+        if self.source != SourceEnum.zoho_crm_archive:
+            raise AccessDenied("Personal Zoho CRM actions use the official MCP server.")
         credentials = data or await self.get_credentials()
-        if self.source == SourceEnum.zoho_crm:
-            credentials = await self.with_company_app(credentials)
 
         async def persist(access: str) -> None:
             credentials.api_key = access
