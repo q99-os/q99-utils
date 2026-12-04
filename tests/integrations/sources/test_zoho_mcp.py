@@ -3,12 +3,25 @@
 import httpx
 import pytest
 
+import logging
+
 from q99_utils.integrations.sources.zoho_mcp import ALLOWED_TOOLS, OAuthServer, TokenRejected, authorization_url, discover, refresh_token, server_url
 
 
 def test_chat_tool_allowlist_excludes_destructive_zoho_operations():
     assert "ZohoCRM_createRecords" in ALLOWED_TOOLS
     assert not any("delete" in name.lower() for name in ALLOWED_TOOLS)
+
+
+def test_http_request_logs_hide_private_mcp_server_path():
+    record = logging.LogRecord(
+        "httpx", logging.INFO, __file__, 1, "HTTP Request: POST %s", (
+            "https://sample.zohomcp.com/mcp/private-key/message",), None,
+    )
+    for log_filter in logging.getLogger("httpx").filters:
+        log_filter.filter(record)
+    assert "/mcp/[redacted]/message" in record.getMessage()
+    assert "private-key" not in record.getMessage()
 
 
 URL = "https://sample-123.zohomcp.com/mcp/server-key/message"

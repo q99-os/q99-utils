@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import re
 import secrets
 from dataclasses import dataclass
@@ -19,6 +20,10 @@ import httpx
 _MCP_HOST = re.compile(r"[a-z0-9-]+\.zohomcp\.(?:com|in|eu|com\.au|com\.cn|jp|ca|sa|uk)")
 _AUTH_HOST = re.compile(r"mcp\.zoho\.(?:com|in|eu|com\.au|com\.cn|jp|ca|sa|uk)")
 _MCP_PATH = re.compile(r"/mcp/[A-Za-z0-9_-]+/message")
+_MCP_LOG_URL = re.compile(
+    r"(https://[a-z0-9-]+\.zohomcp\.(?:com|in|eu|com\.au|com\.cn|jp|ca|sa|uk)/mcp/)"
+    r"[A-Za-z0-9_-]+(/message)"
+)
 _ALLOWED_SCOPES = frozenset({
     "ZohoMCP.tool.execute", "zohocrm.modules.read", "zohocrm.modules.create",
     "zohocrm.modules.update", "zohocrm.settings.modules.read",
@@ -32,6 +37,19 @@ ALLOWED_TOOLS = frozenset({
     "ZohoCRM_getNotes", "ZohoCRM_createNotes",
     "ZohoCRM_updateNoteById",
 })
+
+
+class _RedactMcpUrl(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = _MCP_LOG_URL.sub(r"\1[redacted]\2", message)
+        if redacted != message:
+            record.msg, record.args = redacted, ()
+        return True
+
+
+# httpx logs request URLs at INFO, including the private MCP server path.
+logging.getLogger("httpx").addFilter(_RedactMcpUrl())
 
 
 class TokenRejected(ValueError):
