@@ -3,7 +3,12 @@
 import httpx
 import pytest
 
-from q99_utils.integrations.sources.zoho_mcp import OAuthServer, TokenRejected, authorization_url, discover, refresh_token, server_url
+from q99_utils.integrations.sources.zoho_mcp import ALLOWED_TOOLS, OAuthServer, TokenRejected, authorization_url, discover, refresh_token, server_url
+
+
+def test_chat_tool_allowlist_excludes_destructive_zoho_operations():
+    assert "ZohoCRM_createRecords" in ALLOWED_TOOLS
+    assert not any("delete" in name.lower() for name in ALLOWED_TOOLS)
 
 
 URL = "https://sample-123.zohomcp.com/mcp/server-key/message"

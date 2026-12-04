@@ -25,6 +25,14 @@ _ALLOWED_SCOPES = frozenset({
     "zohocrm.settings.fields.read", "zohocrm.coql.read",
 })
 
+ALLOWED_TOOLS = frozenset({
+    "ZohoCRM_getModules", "ZohoCRM_getFields", "ZohoCRM_getRecords",
+    "ZohoCRM_getRecord", "ZohoCRM_searchRecords", "ZohoCRM_executeCOQLQuery",
+    "ZohoCRM_getRecordCount", "ZohoCRM_createRecords", "ZohoCRM_updateRecord",
+    "ZohoCRM_getNotes", "ZohoCRM_createNotes",
+    "ZohoCRM_updateNoteById",
+})
+
 
 class TokenRejected(ValueError):
     """Zoho rejected this user's refresh grant; the user must reconnect."""
