@@ -1,32 +1,12 @@
 """SCRUM-851 acceptance scenarios: a toy circuit runs end to end through QPUProvider."""
 
-import asyncio
 import importlib
 import sys
 
 import pytest
 
 from q99_utils.quantum import JobStatus, QPUProvider
-
-BELL = """OPENQASM 3.0;
-include "stdgates.inc";
-qubit[2] q;
-bit[2] c;
-h q[0];
-cx q[0], q[1];
-c = measure q;
-"""
-
-FINISHED = {JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELED}
-
-
-async def _wait(provider, job, timeout_s=30.0):
-    deadline = asyncio.get_running_loop().time() + timeout_s
-    while (status := await provider.get_status(job)) not in FINISHED:
-        if asyncio.get_running_loop().time() > deadline:
-            pytest.fail(f"job still {status} after {timeout_s} s")
-        await asyncio.sleep(0.05)
-    return status
+from tests.quantum.helpers import BELL, wait_until_finished
 
 
 async def test_a_bell_circuit_runs_on_the_simulator():
@@ -42,7 +22,7 @@ async def test_a_bell_circuit_runs_on_the_simulator():
     job = await provider.submit("mqt.ddsim.default", BELL, shots=1000)
 
     # Then the job status becomes DONE
-    assert await _wait(provider, job) == JobStatus.DONE
+    assert await wait_until_finished(provider, job) == JobStatus.DONE
 
     # And the result counts contain only "00" and "11"
     result = await provider.get_result(job)
