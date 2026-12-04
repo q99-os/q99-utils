@@ -1,20 +1,21 @@
-"""Read-only QuickBooks Online client for a single connected company."""
+"""QuickBooks Online client and indexed records for one connected company."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import io
-import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 import httpx
 
+from q99_utils.enums import SourceEnum
+from q99_utils.integrations.core.change_detection import classify_change, removals
 from q99_utils.integrations.core.exceptions import (
     AccessDenied,
     AppCredentialExpired,
@@ -25,11 +26,8 @@ from q99_utils.integrations.core.exceptions import (
 )
 from q99_utils.integrations.core.registry import register
 from q99_utils.integrations.core.source import SourceIntegrationInterface
-from q99_utils.integrations.core.change_detection import classify_change, removals
 from q99_utils.integrations.discovery import ChangeKind, DiscoveredFile, ResourceNode
-from q99_utils.enums import SourceEnum
 from q99_utils.models import OnboardingData, PermissionTokens
-
 
 TOKEN_URL = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
 AUTHORIZE_URL = "https://appcenter.intuit.com/connect/oauth2"
@@ -41,6 +39,57 @@ API_HOSTS = {
 ENTITIES = frozenset({"Customer", "Invoice", "Vendor", "Bill", "Purchase", "Account", "Item"})
 REPORTS = frozenset({"ProfitAndLoss", "BalanceSheet", "CashFlow"})
 PAGE_SIZE = 1000
+DOCUMENT_FIELDS = {
+    "Customer": ("DisplayName", "CompanyName", "GivenName", "FamilyName", "PrimaryEmailAddr",
+                 "PrimaryPhone", "BillAddr", "Balance", "Active", "Notes"),
+    "Vendor": ("DisplayName", "CompanyName", "PrimaryEmailAddr", "PrimaryPhone",
+               "BillAddr", "Balance", "Active", "Notes"),
+    "Invoice": ("DocNumber", "TxnDate", "DueDate", "CustomerRef", "TotalAmt", "Balance",
+                "CurrencyRef", "EmailStatus", "PrivateNote"),
+    "Bill": ("DocNumber", "TxnDate", "DueDate", "VendorRef", "TotalAmt", "Balance",
+             "CurrencyRef", "PrivateNote"),
+    "Purchase": ("DocNumber", "TxnDate", "EntityRef", "PaymentType", "TotalAmt",
+                 "CurrencyRef", "PrivateNote"),
+}
+ADDRESS_FIELDS = ("Line1", "Line2", "City", "CountrySubDivisionCode", "PostalCode", "Country")
+
+
+def _json_object(response: httpx.Response, message: str) -> dict:
+    try:
+        body = response.json()
+    except ValueError:
+        raise IntegrationError(message) from None
+    if not isinstance(body, dict):
+        raise IntegrationError(message)
+    return body
+
+
+def _error_field(response: httpx.Response, field: str) -> str | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    value = body.get(field) if isinstance(body, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def _response_body(response: httpx.Response) -> dict:
+    match response.status_code:
+        case 403:
+            raise AccessDenied("QuickBooks denied access to this company.")
+        case 404:
+            raise ResourceNotFound("QuickBooks resource not found.", source="quickbooks")
+        case status if status >= 400:
+            raise IntegrationError(f"QuickBooks request failed ({status}).")
+    body = _json_object(response, "QuickBooks returned an invalid response.")
+    query_response = body.get("QueryResponse")
+    if "Fault" in body or (isinstance(query_response, dict) and "Fault" in query_response):
+        raise IntegrationError("QuickBooks could not complete the request.")
+    return body
+
+
+async def _single_page(rows: list[dict]) -> AsyncIterator[list[dict]]:
+    yield rows
 
 
 def authorization_url(*, client_id: str, redirect_uri: str, state: str) -> str:
@@ -68,11 +117,8 @@ async def exchange_code(
         raise CredentialValidationError("QuickBooks did not accept this authorization.", source="quickbooks")
     if response.status_code >= 400:
         raise IntegrationError(f"QuickBooks authorization failed ({response.status_code}).")
-    try:
-        tokens = response.json()
-    except ValueError:
-        raise IntegrationError("QuickBooks returned an invalid token response.") from None
-    if not isinstance(tokens, dict) or not all(
+    tokens = _json_object(response, "QuickBooks returned an invalid token response.")
+    if not all(
         isinstance(tokens.get(name), str) and tokens[name]
         for name in ("access_token", "refresh_token")
     ):
@@ -117,21 +163,14 @@ class QuickBooksClient:
                 data={"grant_type": "refresh_token", "refresh_token": self.refresh_token},
             )
             if response.status_code in (400, 401):
-                try:
-                    error = response.json().get("error")
-                except (ValueError, AttributeError):
-                    error = None
-                if error == "invalid_client" or response.status_code == 401:
+                if _error_field(response, "error") == "invalid_client" or response.status_code == 401:
                     raise AppCredentialExpired("QuickBooks rejected the connected app.", source="quickbooks")
                 raise CredentialExpired("Reconnect QuickBooks to continue.", source="quickbooks")
             if response.status_code >= 400:
                 raise IntegrationError(f"QuickBooks token refresh failed ({response.status_code}).")
-            try:
-                tokens = response.json()
-            except ValueError:
-                raise IntegrationError("QuickBooks returned an invalid token response.") from None
-            access = tokens.get("access_token") if isinstance(tokens, dict) else None
-            refresh = tokens.get("refresh_token") if isinstance(tokens, dict) else None
+            tokens = _json_object(response, "QuickBooks returned an invalid token response.")
+            access = tokens.get("access_token")
+            refresh = tokens.get("refresh_token")
             if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh:
                 raise IntegrationError("QuickBooks returned an incomplete token pair.")
             # Intuit rotates refresh tokens. Persist both before another request uses them.
@@ -149,26 +188,12 @@ class QuickBooksClient:
                 json=payload,
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             )
-            if response.status_code == 401 and attempt == 0:
+            if response.status_code == 401:
+                if attempt:
+                    raise CredentialExpired("Reconnect QuickBooks to continue.", source="quickbooks")
                 await self._refresh(token)
                 continue
-            if response.status_code == 401:
-                raise CredentialExpired("Reconnect QuickBooks to continue.", source="quickbooks")
-            if response.status_code == 403:
-                raise AccessDenied("QuickBooks denied access to this company.")
-            if response.status_code == 404:
-                raise ResourceNotFound("QuickBooks resource not found.", source="quickbooks")
-            if response.status_code >= 400:
-                raise IntegrationError(f"QuickBooks request failed ({response.status_code}).")
-            try:
-                body = response.json()
-            except ValueError:
-                raise IntegrationError("QuickBooks returned an invalid response.") from None
-            query_response = body.get("QueryResponse") if isinstance(body, dict) else None
-            if (not isinstance(body, dict) or "Fault" in body
-                    or (isinstance(query_response, dict) and "Fault" in query_response)):
-                raise IntegrationError("QuickBooks could not complete the request.")
-            return body
+            return _response_body(response)
         raise AssertionError("unreachable")
 
     async def _get(self, path: str, params: dict | None = None) -> dict:
@@ -222,14 +247,14 @@ class QuickBooksClient:
 
     async def changes(self, entities: Iterable[str], *, since: datetime) -> dict:
         selected = list(dict.fromkeys(entities))
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         if not selected or any(entity not in ENTITIES for entity in selected):
             raise ValueError("Invalid QuickBooks change entities.")
         if not isinstance(since, datetime) or since.tzinfo is None or not now - timedelta(days=30) <= since <= now:
             raise ValueError("QuickBooks CDC supports only the past 30 days.")
         return await self._get("cdc", {
             "entities": ",".join(selected),
-            "changedSince": since.astimezone(timezone.utc).isoformat(),
+            "changedSince": since.astimezone(UTC).isoformat(),
         })
 
     async def create_customer(self, display_name: str, email: str | None = None) -> dict:
@@ -353,8 +378,42 @@ class QuickBooksIntegration(SourceIntegrationInterface):
 
     @staticmethod
     def _document(entity: str, row: dict) -> str:
-        """A stable, searchable snapshot; live reports remain the source for totals."""
-        return json.dumps({"record_type": entity, **row}, ensure_ascii=False, sort_keys=True, indent=2)
+        """Index business fields, not Intuit's transport and version metadata."""
+        def show(value) -> str:
+            if isinstance(value, dict):
+                if "name" in value or "value" in value:
+                    name, ref = value.get("name"), value.get("value")
+                    return f"{name} ({ref})" if name and ref else str(name or ref or "")
+                if "Address" in value:
+                    return str(value["Address"])
+                if "FreeFormNumber" in value:
+                    return str(value["FreeFormNumber"])
+                return ", ".join(str(value[key]) for key in ADDRESS_FIELDS if value.get(key))
+            return str(value)
+
+        lines = [f"# QuickBooks {entity}", f"ID: {row['Id']}"]
+        for field in DOCUMENT_FIELDS[entity]:
+            value = row.get(field)
+            if value is not None and value != "" and value != {}:
+                rendered = show(value)
+                if rendered:
+                    lines.append(f"{field}: {rendered}")
+        if entity in {"Invoice", "Bill", "Purchase"}:
+            for number, line in enumerate(row.get("Line") or [], 1):
+                if not isinstance(line, dict):
+                    continue
+                details = (line.get("SalesItemLineDetail") or
+                           line.get("AccountBasedExpenseLineDetail") or
+                           line.get("ItemBasedExpenseLineDetail") or {})
+                parts = [f"{key}: {show(value)}" for key, value in (
+                    ("Description", line.get("Description")), ("Amount", line.get("Amount")),
+                    ("Item", details.get("ItemRef")), ("Account", details.get("AccountRef")),
+                    ("Customer", details.get("CustomerRef")), ("Quantity", details.get("Qty")),
+                    ("Unit price", details.get("UnitPrice")),
+                ) if value is not None and value != ""]
+                if parts:
+                    lines.append(f"Line {number}: {', '.join(parts)}")
+        return "\n".join(lines) + "\n"
 
     @classmethod
     def _discovered(cls, entity: str, row: dict, known: dict) -> DiscoveredFile | None:
@@ -385,7 +444,7 @@ class QuickBooksIntegration(SourceIntegrationInterface):
             credential_id=self.credential_id, source=str(self.source),
         ) if self.credential_id and self.context.file_store else {})
         cursors = await self.load_sync_cursors()
-        started = datetime.now(timezone.utc)
+        started = datetime.now(UTC)
         try:
             since = datetime.fromisoformat(cursors["quickbooks_last_scan_at"])
         except (KeyError, TypeError, ValueError):
@@ -412,20 +471,22 @@ class QuickBooksIntegration(SourceIntegrationInterface):
                         rows.clear()
                 seen: set[str] = set()
                 if entity_full_scan:
-                    async for page in client.query_pages(entity):
-                        rows.extend(page)
-                for row in rows:
-                    if not isinstance(row, dict):
-                        raise IntegrationError("QuickBooks returned an invalid record.")
-                    reference = self._reference(entity, row)
-                    seen.add(reference)
-                    if row.get("status") == "Deleted":
-                        if reference in known:
-                            changes.extend(removals([reference]))
-                        continue
-                    discovered = self._discovered(entity, row, known)
-                    if discovered:
-                        changes.append(discovered)
+                    pages = client.query_pages(entity)
+                else:
+                    pages = _single_page(rows)
+                async for page in pages:
+                    for row in page:
+                        if not isinstance(row, dict):
+                            raise IntegrationError("QuickBooks returned an invalid record.")
+                        reference = self._reference(entity, row)
+                        seen.add(reference)
+                        if row.get("status") == "Deleted":
+                            if reference in known:
+                                changes.extend(removals([reference]))
+                            continue
+                        discovered = self._discovered(entity, row, known)
+                        if discovered:
+                            changes.append(discovered)
                 if entity_full_scan:
                     changes.extend(removals(known_entity - seen))
         changes.extend(removals(ref for ref in known if ref.split("/", 1)[0] not in roots))

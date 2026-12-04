@@ -1,7 +1,7 @@
 import asyncio
 import json
-from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
@@ -9,10 +9,21 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
-from q99_utils.integrations.core.exceptions import AppCredentialExpired, IntegrationError
 from q99_utils.enums import SourceEnum
+from q99_utils.integrations.core.exceptions import (
+    AccessDenied,
+    AppCredentialExpired,
+    CredentialExpired,
+    IntegrationError,
+    ResourceNotFound,
+)
 from q99_utils.integrations.discovery import ChangeKind
-from q99_utils.integrations.sources.quickbooks import QuickBooksClient, QuickBooksIntegration, authorization_url, exchange_code
+from q99_utils.integrations.sources.quickbooks import (
+    QuickBooksClient,
+    QuickBooksIntegration,
+    authorization_url,
+    exchange_code,
+)
 
 
 def client(http, persist):
@@ -109,6 +120,53 @@ async def test_invalid_app_is_distinct_from_expired_company_grant():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status,error", [
+    (403, AccessDenied), (404, ResourceNotFound), (500, IntegrationError),
+])
+async def test_company_errors_do_not_refresh_token(status, error):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(status)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(error):
+            await client(http, AsyncMock()).company_info()
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_unauthorized_response_requires_reconnection():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path.endswith("/tokens/bearer"):
+            return httpx.Response(200, json={"access_token": "new", "refresh_token": "new-refresh"})
+        return httpx.Response(401)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(CredentialExpired):
+            await client(http, AsyncMock()).company_info()
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_malformed_refresh_response_is_not_saved():
+    def respond(request):
+        if request.url.path.endswith("/tokens/bearer"):
+            return httpx.Response(200, content=b"not JSON")
+        return httpx.Response(401)
+
+    persist = AsyncMock()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        with pytest.raises(IntegrationError, match="invalid token response"):
+            await client(http, persist).company_info()
+    persist.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_wrong_company_and_faults_are_rejected():
     async with httpx.AsyncClient(transport=httpx.MockTransport(
         lambda _: httpx.Response(200, json={"CompanyInfo": {"Id": "other"}})
@@ -146,7 +204,7 @@ async def test_untrusted_query_names_and_expired_cdc_window_never_make_requests(
         with pytest.raises(ValueError):
             await qb.query_page("Invoice; DELETE")
         with pytest.raises(ValueError):
-            await qb.changes(["Invoice"], since=datetime.now(timezone.utc) - timedelta(days=31))
+            await qb.changes(["Invoice"], since=datetime.now(UTC) - timedelta(days=31))
 
 
 @pytest.mark.asyncio
@@ -182,7 +240,7 @@ async def test_cdc_removes_deleted_record_without_full_scan():
     qb.credential_id = "credential"
     qb.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Customer"]))
     qb.load_sync_cursors = AsyncMock(return_value={
-        "quickbooks_last_scan_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+        "quickbooks_last_scan_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
         "quickbooks_roots": ["Customer"],
     })
     qb.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value={"Customer/7": object()}))
@@ -234,3 +292,23 @@ async def test_customer_sparse_update_uses_latest_sync_token():
         result = await client(http, lambda *_: None).update_customer("5", display_name="New name")
     assert result["SyncToken"] == "10"
     assert json.loads(requests[1].content) == {"Id": "5", "SyncToken": "9", "sparse": True, "DisplayName": "New name"}
+
+
+def test_index_document_keeps_business_text_without_intuit_metadata():
+    invoice = {
+        "Id": "12", "DocNumber": "INV-12", "CustomerRef": {"value": "5", "name": "Acme"},
+        "TotalAmt": 120, "Balance": 0, "MetaData": {"LastUpdatedTime": "2026-12-01"},
+        "SyncToken": "9", "domain": "QBO", "Line": [
+            {"Description": "Consulting", "Amount": 120,
+             "SalesItemLineDetail": {"ItemRef": {"value": "7", "name": "Services"}, "Qty": 2}},
+        ],
+    }
+    text = QuickBooksIntegration._document("Invoice", invoice)
+    assert "Acme (5)" in text and "Consulting" in text and "Services (7)" in text
+    assert "TotalAmt: 120" in text and "Balance: 0" in text
+    assert "MetaData" not in text and "SyncToken" not in text and "domain" not in text
+
+    old = QuickBooksIntegration._discovered("Invoice", invoice, {})
+    changed_metadata = {**invoice, "SyncToken": "10", "MetaData": {"LastUpdatedTime": "2026-12-02"}}
+    new = QuickBooksIntegration._discovered("Invoice", changed_metadata, {})
+    assert old.content_hash == new.content_hash
