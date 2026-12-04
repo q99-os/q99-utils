@@ -32,7 +32,7 @@ def open_device(device_id: str) -> Any:
 
 def describe(device: Any) -> dict[str, Any]:
     """The device's fields for ``DeviceInfo``."""
-    formats = [program_format.name for program_format in device.supported_program_formats()]
+    formats = program_formats(device)
     coupling = device.coupling_map()
     return {
         "id": device.id,
@@ -50,6 +50,20 @@ def submit_qasm3(device: Any, program: str, shots: int) -> Any:
     return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
 
 
+def retrieve_job(device: Any, job_id: str) -> Any:
+    """Finds a job again by id; raises on devices that can't (DDSIM: 'Not supported')."""
+    return device.retrieve_job_by_id(job_id)
+
+
+def cancel(job: Any) -> None:
+    """Returns at once on DDSIM; raises if the job has already finished."""
+    job.cancel()
+
+
+def program_formats(device: Any) -> list[str]:
+    return [program_format.name for program_format in device.supported_program_formats()]
+
+
 def job_id(job: Any) -> str:
     return str(job.id)
 
@@ -64,4 +78,15 @@ def job_counts(job: Any) -> dict[str, int]:
     return {str(key): int(value) for key, value in job.get_counts().items()}
 
 
-__all__ = ["describe", "device_ids", "job_counts", "job_id", "job_status", "open_device", "submit_qasm3"]
+__all__ = [
+    "cancel",
+    "describe",
+    "device_ids",
+    "job_counts",
+    "job_id",
+    "job_status",
+    "open_device",
+    "program_formats",
+    "retrieve_job",
+    "submit_qasm3",
+]

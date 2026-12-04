@@ -33,5 +33,10 @@ class QPUProvider(Protocol):
         """The measurements of a DONE job; any other state raises."""
         ...
 
+    async def cancel(self, job: JobRef) -> JobStatus:
+        """Stops a job and returns its status afterwards: CANCELED, or DONE or
+        FAILED if it had already finished."""
+        ...
+
 
 __all__ = ["QPUProvider"]
