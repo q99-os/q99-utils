@@ -233,6 +233,12 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/branch-title/"
         return await self._request(method="POST", url=url, json={"title": title, "if_unnamed": True})
 
+    async def save_form(self, message_id: str, artifact_id: str, was: str, form: dict):
+        """Keep the latest state of a form on the answer that made it, leaving the rest of its metadata; refused (409)
+        unless the form is still in the status it `was` when the change was made."""
+        url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/form/"
+        return await self._request(method="POST", url=url, json={"artifact_id": artifact_id, "was": was, "form": form})
+
     async def patch_message(self, message_id:str, json:dict):
         message_url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/"
         
