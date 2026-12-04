@@ -44,6 +44,38 @@ READ_SCOPES = ",".join([
 ])
 
 
+def _error_field(response: httpx.Response, field: str) -> str | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    value = body.get(field) if isinstance(body, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def _json_object(response: httpx.Response, message: str) -> dict:
+    try:
+        body = response.json()
+    except ValueError:
+        raise IntegrationError(message) from None
+    if not isinstance(body, dict):
+        raise IntegrationError(message)
+    return body
+
+
+def _crm_body(response: httpx.Response) -> dict:
+    match response.status_code:
+        case 403:
+            raise AccessDenied("Zoho CRM denied access to this record.")
+        case 404:
+            raise ResourceNotFound("Zoho CRM record not found.", source=SourceEnum.zoho_crm_archive)
+        case status if status >= 400:
+            raise IntegrationError(f"Zoho CRM request failed ({status}).")
+        case 204:
+            return {}
+    return _json_object(response, "Zoho CRM returned an invalid response.")
+
+
 def accounts_host(value: str) -> str:
     host = value.rstrip("/")
     if host not in ACCOUNTS_HOSTS:
@@ -80,12 +112,9 @@ async def exchange_code(http: httpx.AsyncClient, *, accounts_url: str, client_id
         "client_secret": client_secret, "code": code, "redirect_uri": redirect_uri,
     })
     if response.status_code >= 400:
-        raise CredentialValidationError("Zoho did not accept this authorization.", source="zoho_crm")
-    try:
-        tokens = response.json()
-    except ValueError:
-        raise IntegrationError("Zoho returned an invalid token response.") from None
-    if not isinstance(tokens, dict) or not tokens.get("access_token") or not tokens.get("refresh_token"):
+        raise CredentialValidationError("Zoho did not accept this authorization.", source=SourceEnum.zoho_crm_archive)
+    tokens = _json_object(response, "Zoho returned an invalid token response.")
+    if not tokens.get("access_token") or not tokens.get("refresh_token"):
         raise IntegrationError("Zoho did not return a complete token pair.")
     tokens["api_domain"] = api_host(tokens.get("api_domain") or "")
     return tokens
@@ -96,7 +125,7 @@ class ZohoCrmClient:
                  persist_access: Callable[[str], Awaitable[None]]) -> None:
         if not all((credentials.api_key, credentials.refresh_token, credentials.client_id,
                     credentials.client_secret, credentials.api_base, credentials.zoho_accounts_url)):
-            raise CredentialValidationError("Zoho CRM connection is incomplete.", source="zoho_crm")
+            raise CredentialValidationError("Zoho CRM connection is incomplete.", source=SourceEnum.zoho_crm_archive)
         self.http = http
         self.credentials = credentials
         self.api_base = api_host(credentials.api_base)
@@ -112,18 +141,16 @@ class ZohoCrmClient:
                 "grant_type": "refresh_token", "refresh_token": self.credentials.refresh_token,
                 "client_id": self.credentials.client_id, "client_secret": self.credentials.client_secret,
             })
-            if response.status_code >= 400:
-                try:
-                    error = response.json().get("error")
-                except (ValueError, AttributeError):
-                    error = None
-                if error == "invalid_client":
-                    raise AppCredentialExpired("Zoho rejected this OAuth app.", source="zoho_crm")
-                if error == "invalid_code":
-                    raise CredentialExpired("Reconnect Zoho CRM to continue.", source="zoho_crm")
-                raise IntegrationError(f"Zoho token refresh failed ({response.status_code}).")
-            tokens = response.json()
-            access = tokens.get("access_token") if isinstance(tokens, dict) else None
+            if response.is_error:
+                match _error_field(response, "error"):
+                    case "invalid_client":
+                        raise AppCredentialExpired("Zoho rejected this OAuth app.", source=SourceEnum.zoho_crm_archive)
+                    case "invalid_code":
+                        raise CredentialExpired("Reconnect Zoho CRM to continue.", source=SourceEnum.zoho_crm_archive)
+                    case _:
+                        raise IntegrationError(f"Zoho token refresh failed ({response.status_code}).")
+            tokens = _json_object(response, "Zoho returned an invalid access token.")
+            access = tokens.get("access_token")
             if not isinstance(access, str) or not access:
                 raise IntegrationError("Zoho returned an invalid access token.")
             if tokens.get("api_domain") and api_host(tokens["api_domain"]) != self.api_base:
@@ -141,32 +168,13 @@ class ZohoCrmClient:
                 headers={"Authorization": f"Zoho-oauthtoken {token}", "Accept": "application/json"},
             )
             if response.status_code == 401:
-                try:
-                    error_code = response.json().get("code")
-                except (ValueError, AttributeError):
-                    error_code = None
-                if error_code == "OAUTH_SCOPE_MISMATCH":
+                if _error_field(response, "code") == "OAUTH_SCOPE_MISMATCH":
                     raise AccessDenied("Zoho CRM did not grant this operation's scope.")
-            if response.status_code == 401 and attempt == 0:
+                if attempt:
+                    raise CredentialExpired("Reconnect Zoho CRM to continue.", source=SourceEnum.zoho_crm_archive)
                 await self._refresh(token)
                 continue
-            if response.status_code == 401:
-                raise CredentialExpired("Reconnect Zoho CRM to continue.", source="zoho_crm")
-            if response.status_code == 403:
-                raise AccessDenied("Zoho CRM denied access to this record.")
-            if response.status_code == 404:
-                raise ResourceNotFound("Zoho CRM record not found.", source="zoho_crm")
-            if response.status_code >= 400:
-                raise IntegrationError(f"Zoho CRM request failed ({response.status_code}).")
-            if response.status_code == 204:
-                return {}
-            try:
-                body = response.json()
-            except ValueError:
-                raise IntegrationError("Zoho CRM returned an invalid response.") from None
-            if not isinstance(body, dict):
-                raise IntegrationError("Zoho CRM returned an invalid response.")
-            return body
+            return _crm_body(response)
         raise AssertionError("unreachable")
 
     async def organization(self) -> dict:

@@ -12,7 +12,9 @@ from q99_utils.integrations.discovery import ChangeKind
 from q99_utils.integrations.sources.zoho_crm import (
     ZohoCrmClient, ZohoCrmIntegration, accounts_host, api_host, authorization_url, exchange_code,
 )
-from q99_utils.integrations.core import AccessDenied
+from q99_utils.integrations.core import (
+    AccessDenied, AppCredentialExpired, CredentialExpired, IntegrationError, ResourceNotFound,
+)
 from q99_utils.models import OnboardingData, PermissionTokens
 
 
@@ -142,3 +144,80 @@ async def test_missing_scope_does_not_trigger_token_refresh():
         with pytest.raises(AccessDenied):
             await client.records("Contacts")
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,error", [
+    (403, AccessDenied), (404, ResourceNotFound), (500, IntegrationError),
+])
+async def test_company_http_errors_are_reported_without_refresh(status, error):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(status)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ZohoCrmClient(http, credentials(), AsyncMock())
+        with pytest.raises(error) as raised:
+            await client.request("Contacts")
+    assert len(requests) == 1
+    if status == 404:
+        assert raised.value.source == SourceEnum.zoho_crm_archive
+
+
+@pytest.mark.asyncio
+async def test_company_no_content_response_is_empty():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(204)
+    )) as http:
+        client = ZohoCrmClient(http, credentials(), AsyncMock())
+        assert await client.request("Contacts") == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code,error", [
+    ("invalid_client", AppCredentialExpired), ("invalid_code", CredentialExpired),
+])
+async def test_company_refresh_rejection_identifies_the_right_connection(code, error):
+    def respond(request):
+        if request.url.host == "accounts.zoho.com":
+            return httpx.Response(400, json={"error": code})
+        return httpx.Response(401)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ZohoCrmClient(http, credentials(), AsyncMock())
+        with pytest.raises(error) as raised:
+            await client.request("Contacts")
+    assert raised.value.source == SourceEnum.zoho_crm_archive
+
+
+@pytest.mark.asyncio
+async def test_company_second_unauthorized_response_requires_reconnection():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.url.host == "accounts.zoho.com":
+            return httpx.Response(200, json={"access_token": "new"})
+        return httpx.Response(401)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ZohoCrmClient(http, credentials(), AsyncMock())
+        with pytest.raises(CredentialExpired) as raised:
+            await client.request("Contacts")
+    assert raised.value.source == SourceEnum.zoho_crm_archive
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_malformed_refresh_response_is_an_integration_error():
+    def respond(request):
+        if request.url.host == "accounts.zoho.com":
+            return httpx.Response(200, content=b"not JSON")
+        return httpx.Response(401)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ZohoCrmClient(http, credentials(), AsyncMock())
+        with pytest.raises(IntegrationError, match="invalid access token"):
+            await client.request("Contacts")
