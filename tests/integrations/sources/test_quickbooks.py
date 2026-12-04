@@ -234,3 +234,23 @@ async def test_customer_sparse_update_uses_latest_sync_token():
         result = await client(http, lambda *_: None).update_customer("5", display_name="New name")
     assert result["SyncToken"] == "10"
     assert json.loads(requests[1].content) == {"Id": "5", "SyncToken": "9", "sparse": True, "DisplayName": "New name"}
+
+
+def test_index_document_keeps_business_text_without_intuit_metadata():
+    invoice = {
+        "Id": "12", "DocNumber": "INV-12", "CustomerRef": {"value": "5", "name": "Acme"},
+        "TotalAmt": 120, "Balance": 0, "MetaData": {"LastUpdatedTime": "2026-12-01"},
+        "SyncToken": "9", "domain": "QBO", "Line": [
+            {"Description": "Consulting", "Amount": 120,
+             "SalesItemLineDetail": {"ItemRef": {"value": "7", "name": "Services"}, "Qty": 2}},
+        ],
+    }
+    text = QuickBooksIntegration._document("Invoice", invoice)
+    assert "Acme (5)" in text and "Consulting" in text and "Services (7)" in text
+    assert "TotalAmt: 120" in text and "Balance: 0" in text
+    assert "MetaData" not in text and "SyncToken" not in text and "domain" not in text
+
+    old = QuickBooksIntegration._discovered("Invoice", invoice, {})
+    changed_metadata = {**invoice, "SyncToken": "10", "MetaData": {"LastUpdatedTime": "2026-12-02"}}
+    new = QuickBooksIntegration._discovered("Invoice", changed_metadata, {})
+    assert old.content_hash == new.content_hash

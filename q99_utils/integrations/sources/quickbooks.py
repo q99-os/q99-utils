@@ -1,11 +1,10 @@
-"""Read-only QuickBooks Online client for a single connected company."""
+"""QuickBooks Online client and indexed records for one connected company."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import io
-import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
@@ -41,6 +40,19 @@ API_HOSTS = {
 ENTITIES = frozenset({"Customer", "Invoice", "Vendor", "Bill", "Purchase", "Account", "Item"})
 REPORTS = frozenset({"ProfitAndLoss", "BalanceSheet", "CashFlow"})
 PAGE_SIZE = 1000
+DOCUMENT_FIELDS = {
+    "Customer": ("DisplayName", "CompanyName", "GivenName", "FamilyName", "PrimaryEmailAddr",
+                 "PrimaryPhone", "BillAddr", "Balance", "Active", "Notes"),
+    "Vendor": ("DisplayName", "CompanyName", "PrimaryEmailAddr", "PrimaryPhone",
+               "BillAddr", "Balance", "Active", "Notes"),
+    "Invoice": ("DocNumber", "TxnDate", "DueDate", "CustomerRef", "TotalAmt", "Balance",
+                "CurrencyRef", "EmailStatus", "PrivateNote"),
+    "Bill": ("DocNumber", "TxnDate", "DueDate", "VendorRef", "TotalAmt", "Balance",
+             "CurrencyRef", "PrivateNote"),
+    "Purchase": ("DocNumber", "TxnDate", "EntityRef", "PaymentType", "TotalAmt",
+                 "CurrencyRef", "PrivateNote"),
+}
+ADDRESS_FIELDS = ("Line1", "Line2", "City", "CountrySubDivisionCode", "PostalCode", "Country")
 
 
 def authorization_url(*, client_id: str, redirect_uri: str, state: str) -> str:
@@ -353,8 +365,42 @@ class QuickBooksIntegration(SourceIntegrationInterface):
 
     @staticmethod
     def _document(entity: str, row: dict) -> str:
-        """A stable, searchable snapshot; live reports remain the source for totals."""
-        return json.dumps({"record_type": entity, **row}, ensure_ascii=False, sort_keys=True, indent=2)
+        """Index business fields, not Intuit's transport and version metadata."""
+        def show(value) -> str:
+            if isinstance(value, dict):
+                if "name" in value or "value" in value:
+                    name, ref = value.get("name"), value.get("value")
+                    return f"{name} ({ref})" if name and ref else str(name or ref or "")
+                if "Address" in value:
+                    return str(value["Address"])
+                if "FreeFormNumber" in value:
+                    return str(value["FreeFormNumber"])
+                return ", ".join(str(value[key]) for key in ADDRESS_FIELDS if value.get(key))
+            return str(value)
+
+        lines = [f"# QuickBooks {entity}", f"ID: {row['Id']}"]
+        for field in DOCUMENT_FIELDS[entity]:
+            value = row.get(field)
+            if value is not None and value != "" and value != {}:
+                rendered = show(value)
+                if rendered:
+                    lines.append(f"{field}: {rendered}")
+        if entity in {"Invoice", "Bill", "Purchase"}:
+            for number, line in enumerate(row.get("Line") or [], 1):
+                if not isinstance(line, dict):
+                    continue
+                details = (line.get("SalesItemLineDetail") or
+                           line.get("AccountBasedExpenseLineDetail") or
+                           line.get("ItemBasedExpenseLineDetail") or {})
+                parts = [f"{key}: {show(value)}" for key, value in (
+                    ("Description", line.get("Description")), ("Amount", line.get("Amount")),
+                    ("Item", details.get("ItemRef")), ("Account", details.get("AccountRef")),
+                    ("Customer", details.get("CustomerRef")), ("Quantity", details.get("Qty")),
+                    ("Unit price", details.get("UnitPrice")),
+                ) if value is not None and value != ""]
+                if parts:
+                    lines.append(f"Line {number}: {', '.join(parts)}")
+        return "\n".join(lines) + "\n"
 
     @classmethod
     def _discovered(cls, entity: str, row: dict, known: dict) -> DiscoveredFile | None:
@@ -412,20 +458,24 @@ class QuickBooksIntegration(SourceIntegrationInterface):
                         rows.clear()
                 seen: set[str] = set()
                 if entity_full_scan:
-                    async for page in client.query_pages(entity):
-                        rows.extend(page)
-                for row in rows:
-                    if not isinstance(row, dict):
-                        raise IntegrationError("QuickBooks returned an invalid record.")
-                    reference = self._reference(entity, row)
-                    seen.add(reference)
-                    if row.get("status") == "Deleted":
-                        if reference in known:
-                            changes.extend(removals([reference]))
-                        continue
-                    discovered = self._discovered(entity, row, known)
-                    if discovered:
-                        changes.append(discovered)
+                    pages = client.query_pages(entity)
+                else:
+                    async def changed_page():
+                        yield rows
+                    pages = changed_page()
+                async for page in pages:
+                    for row in page:
+                        if not isinstance(row, dict):
+                            raise IntegrationError("QuickBooks returned an invalid record.")
+                        reference = self._reference(entity, row)
+                        seen.add(reference)
+                        if row.get("status") == "Deleted":
+                            if reference in known:
+                                changes.extend(removals([reference]))
+                            continue
+                        discovered = self._discovered(entity, row, known)
+                        if discovered:
+                            changes.append(discovered)
                 if entity_full_scan:
                     changes.extend(removals(known_entity - seen))
         changes.extend(removals(ref for ref in known if ref.split("/", 1)[0] not in roots))
