@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
+import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 import httpx
@@ -21,8 +25,10 @@ from q99_utils.integrations.core.exceptions import (
 )
 from q99_utils.integrations.core.registry import register
 from q99_utils.integrations.core.source import SourceIntegrationInterface
+from q99_utils.integrations.core.change_detection import classify_change, removals
+from q99_utils.integrations.discovery import ChangeKind, DiscoveredFile, ResourceNode
 from q99_utils.enums import SourceEnum
-from q99_utils.models import OnboardingData
+from q99_utils.models import OnboardingData, PermissionTokens
 
 
 TOKEN_URL = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
@@ -32,7 +38,7 @@ API_HOSTS = {
     "sandbox": "https://sandbox-quickbooks.api.intuit.com",
     "production": "https://quickbooks.api.intuit.com",
 }
-ENTITIES = frozenset({"Customer", "Invoice", "Vendor", "Bill", "Purchase", "Account"})
+ENTITIES = frozenset({"Customer", "Invoice", "Vendor", "Bill", "Purchase", "Account", "Item"})
 REPORTS = frozenset({"ProfitAndLoss", "BalanceSheet", "CashFlow"})
 PAGE_SIZE = 1000
 
@@ -132,12 +138,15 @@ class QuickBooksClient:
             await self.persist_tokens(access, refresh)
             self.access_token, self.refresh_token = access, refresh
 
-    async def _get(self, path: str, params: dict | None = None) -> dict:
+    async def _request(self, method: str, path: str, *, params: dict | None = None,
+                       payload: dict | None = None) -> dict:
         for attempt in range(2):
             token = self.access_token
-            response = await self.http.get(
+            response = await self.http.request(
+                method,
                 f"{self.base_url}/{path}",
                 params=params,
+                json=payload,
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             )
             if response.status_code == 401 and attempt == 0:
@@ -162,6 +171,12 @@ class QuickBooksClient:
             return body
         raise AssertionError("unreachable")
 
+    async def _get(self, path: str, params: dict | None = None) -> dict:
+        return await self._request("GET", path, params=params)
+
+    async def _post(self, path: str, payload: dict) -> dict:
+        return await self._request("POST", path, payload=payload)
+
     async def company_info(self) -> dict:
         body = await self._get(f"companyinfo/{self.realm_id}")
         info = body.get("CompanyInfo")
@@ -181,7 +196,8 @@ class QuickBooksClient:
     async def query_page(self, entity: str, *, start: int = 1, limit: int = PAGE_SIZE) -> list[dict]:
         if entity not in ENTITIES or type(start) is not int or start < 1 or type(limit) is not int or not 1 <= limit <= PAGE_SIZE:
             raise ValueError("Invalid QuickBooks entity or page.")
-        body = await self._get("query", {"query": f"SELECT * FROM {entity} STARTPOSITION {start} MAXRESULTS {limit}"})
+        active_filter = " WHERE Active IN (true, false)" if entity in {"Customer", "Vendor", "Account", "Item"} else ""
+        body = await self._get("query", {"query": f"SELECT * FROM {entity}{active_filter} STARTPOSITION {start} MAXRESULTS {limit}"})
         rows = (body.get("QueryResponse") or {}).get(entity) or []
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows) or len(rows) > limit:
             raise IntegrationError("QuickBooks returned an invalid query page.")
@@ -216,9 +232,82 @@ class QuickBooksClient:
             "changedSince": since.astimezone(timezone.utc).isoformat(),
         })
 
+    async def create_customer(self, display_name: str, email: str | None = None) -> dict:
+        if not isinstance(display_name, str) or not 1 <= len(display_name.strip()) <= 500:
+            raise ValueError("Customer display name is required (max 500 characters).")
+        payload: dict = {"DisplayName": display_name.strip()}
+        if email is not None:
+            if not isinstance(email, str) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+                raise ValueError("Invalid customer email.")
+            payload["PrimaryEmailAddr"] = {"Address": email}
+        return (await self._post("customer", payload))["Customer"]
+
+    async def update_customer(self, record_id: str, *, display_name: str | None = None,
+                              email: str | None = None) -> dict:
+        if display_name is None and email is None:
+            raise ValueError("Provide a customer field to update.")
+        current = await self.record("Customer", record_id)
+        payload: dict = {"Id": record_id, "SyncToken": current["SyncToken"], "sparse": True}
+        if display_name is not None:
+            if not 1 <= len(display_name.strip()) <= 500:
+                raise ValueError("Customer display name is required (max 500 characters).")
+            payload["DisplayName"] = display_name.strip()
+        if email is not None:
+            if not isinstance(email, str) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+                raise ValueError("Invalid customer email.")
+            payload["PrimaryEmailAddr"] = {"Address": email}
+        return (await self._post("customer", payload))["Customer"]
+
+    async def create_invoice(self, customer_id: str, lines: list[dict],
+                             currency_id: str | None = None) -> dict:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", customer_id):
+            raise ValueError("Invalid customer ID.")
+        if not isinstance(lines, list) or not 1 <= len(lines) <= 100:
+            raise ValueError("An invoice needs between 1 and 100 lines.")
+        prepared = []
+        for line in lines:
+            item_id = line.get("item_id") if isinstance(line, dict) else None
+            if not isinstance(item_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", item_id):
+                raise ValueError("Each invoice line needs a valid QuickBooks item ID.")
+            try:
+                amount = Decimal(str(line["amount"]))
+            except (KeyError, InvalidOperation, TypeError):
+                raise ValueError("Each invoice line needs an amount.") from None
+            if not amount.is_finite() or amount <= 0 or amount.as_tuple().exponent < -2:
+                raise ValueError("Invoice amounts must be positive with at most two decimals.")
+            item = {"Amount": float(amount), "DetailType": "SalesItemLineDetail",
+                    "SalesItemLineDetail": {"ItemRef": {"value": item_id}}}
+            if line.get("description"):
+                item["Description"] = str(line["description"])[:4000]
+            prepared.append(item)
+        payload: dict = {"CustomerRef": {"value": customer_id}, "Line": prepared}
+        if currency_id is not None:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", currency_id):
+                raise ValueError("Invalid QuickBooks currency ID.")
+            payload["CurrencyRef"] = {"value": currency_id}
+        return (await self._post("invoice", payload))["Invoice"]
+
+    async def update_invoice(self, record_id: str, *, due_date: date | None = None,
+                             private_note: str | None = None) -> dict:
+        if due_date is None and private_note is None:
+            raise ValueError("Provide an invoice field to update.")
+        current = await self.record("Invoice", record_id)
+        payload: dict = {"Id": record_id, "SyncToken": current["SyncToken"], "sparse": True}
+        if due_date is not None:
+            if type(due_date) is not date:
+                raise ValueError("Invalid invoice due date.")
+            payload["DueDate"] = due_date.isoformat()
+        if private_note is not None:
+            if not isinstance(private_note, str) or len(private_note) > 4000:
+                raise ValueError("Invoice note is too long.")
+            payload["PrivateNote"] = private_note
+        return (await self._post("invoice", payload))["Invoice"]
+
 
 @register(SourceEnum.quickbooks)
 class QuickBooksIntegration(SourceIntegrationInterface):
+    INDEXED_ENTITIES = frozenset({"Customer", "Invoice", "Vendor", "Bill", "Purchase"})
+
     @asynccontextmanager
     async def session(self, data: OnboardingData | None = None) -> AsyncIterator[QuickBooksClient]:
         credentials = data or await self.get_credentials()
@@ -248,3 +337,112 @@ class QuickBooksIntegration(SourceIntegrationInterface):
     async def test_connection(self, data: OnboardingData | None = None) -> None:
         async with self.session(data) as client:
             await client.company_info()
+
+    async def list_tree(self, path: str = "") -> tuple[list[ResourceNode], bool]:
+        if path:
+            return [], False
+        return [ResourceNode(name=entity, path=entity, node_type="folder", has_children=False)
+                for entity in sorted(self.INDEXED_ENTITIES)], False
+
+    @staticmethod
+    def _reference(entity: str, row: dict) -> str:
+        record_id = str(row.get("Id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", record_id):
+            raise IntegrationError("QuickBooks returned a record without a valid ID.")
+        return f"{entity}/{record_id}"
+
+    @staticmethod
+    def _document(entity: str, row: dict) -> str:
+        """A stable, searchable snapshot; live reports remain the source for totals."""
+        return json.dumps({"record_type": entity, **row}, ensure_ascii=False, sort_keys=True, indent=2)
+
+    @classmethod
+    def _discovered(cls, entity: str, row: dict, known: dict) -> DiscoveredFile | None:
+        reference = cls._reference(entity, row)
+        digest = hashlib.sha256(cls._document(entity, row).encode("utf-8")).hexdigest()
+        permissions = [PermissionTokens.ADMIN_ONLY]
+        previous = known.get(reference)
+        change = (classify_change(
+            stored_modified_at=previous.source_modified_at, stored_hash=previous.content_hash,
+            stored_perms=previous.permissions, content_hash=digest, source_modified_at=None,
+            source_perms=permissions,
+        ) if previous else ChangeKind.ADDED)
+        if change is None:
+            return None
+        return DiscoveredFile(
+            name=f"{entity} {row['Id']}.txt", reference=reference, permissions=permissions,
+            content_hash=digest, mime_type="text/plain", change_kind=change,
+        )
+
+    async def files_discovery(self) -> tuple[list[DiscoveredFile], dict]:
+        credentials = await self.get_credentials()
+        if not (self.credentials or {}).get("is_active", True):
+            raise AccessDenied("Activate QuickBooks before syncing.")
+        roots = set(credentials.root_folders or [])
+        if not roots <= self.INDEXED_ENTITIES:
+            raise ValueError("Unknown QuickBooks data category.")
+        known = (await self.context.file_store.indexed_files(
+            credential_id=self.credential_id, source=str(self.source),
+        ) if self.credential_id and self.context.file_store else {})
+        cursors = await self.load_sync_cursors()
+        started = datetime.now(timezone.utc)
+        try:
+            since = datetime.fromisoformat(cursors["quickbooks_last_scan_at"])
+        except (KeyError, TypeError, ValueError):
+            since = None
+        full_scan = (since is None or since.tzinfo is None or since > started
+                     or started - since >= timedelta(days=29)
+                     or sorted(roots) != cursors.get("quickbooks_roots"))
+        changes: list[DiscoveredFile] = []
+        async with self.session(credentials) as client:
+            for entity in sorted(roots):
+                known_entity = {ref for ref in known if ref.startswith(f"{entity}/")}
+                entity_full_scan = full_scan or not known_entity
+                rows: list[dict] = []
+                if not entity_full_scan:
+                    response = await client.changes([entity], since=max(
+                        since - timedelta(minutes=1), started - timedelta(days=29),
+                    ))
+                    groups = (response.get("CDCResponse") or [{}])[0].get("QueryResponse") or []
+                    if not isinstance(groups, list) or any(not isinstance(group, dict) for group in groups):
+                        raise IntegrationError("QuickBooks returned an invalid change response.")
+                    rows = [row for group in groups for row in group.get(entity, [])]
+                    entity_full_scan = len(rows) >= 1000 or any(group.get("totalCount", 0) >= 1000 for group in groups)
+                    if entity_full_scan:
+                        rows.clear()
+                seen: set[str] = set()
+                if entity_full_scan:
+                    async for page in client.query_pages(entity):
+                        rows.extend(page)
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise IntegrationError("QuickBooks returned an invalid record.")
+                    reference = self._reference(entity, row)
+                    seen.add(reference)
+                    if row.get("status") == "Deleted":
+                        if reference in known:
+                            changes.extend(removals([reference]))
+                        continue
+                    discovered = self._discovered(entity, row, known)
+                    if discovered:
+                        changes.append(discovered)
+                if entity_full_scan:
+                    changes.extend(removals(known_entity - seen))
+        changes.extend(removals(ref for ref in known if ref.split("/", 1)[0] not in roots))
+        return changes, {**cursors, "quickbooks_last_scan_at": started.isoformat(), "quickbooks_roots": sorted(roots)}
+
+    async def get_files_from_path(self, file_path: str, metadata=None, config=None, *args, **kwargs):
+        try:
+            entity, record_id = file_path.split("/", 1)
+        except ValueError:
+            raise ValueError("Invalid QuickBooks record path.") from None
+        if entity not in self.INDEXED_ENTITIES:
+            raise ValueError("Invalid QuickBooks record type.")
+        credentials = await self.get_credentials()
+        if not (self.credentials or {}).get("is_active", True):
+            raise AccessDenied("QuickBooks is inactive.")
+        if entity not in (credentials.root_folders or []):
+            raise AccessDenied("This QuickBooks data category is not selected for sync.")
+        async with self.session() as client:
+            record = await client.record(entity, record_id)
+        return io.BytesIO(self._document(entity, record).encode("utf-8"))

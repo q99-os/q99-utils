@@ -1,12 +1,18 @@
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 
 from q99_utils.integrations.core.exceptions import AppCredentialExpired, IntegrationError
-from q99_utils.integrations.sources.quickbooks import QuickBooksClient, authorization_url, exchange_code
+from q99_utils.enums import SourceEnum
+from q99_utils.integrations.discovery import ChangeKind
+from q99_utils.integrations.sources.quickbooks import QuickBooksClient, QuickBooksIntegration, authorization_url, exchange_code
 
 
 def client(http, persist):
@@ -141,3 +147,90 @@ async def test_untrusted_query_names_and_expired_cdc_window_never_make_requests(
             await qb.query_page("Invoice; DELETE")
         with pytest.raises(ValueError):
             await qb.changes(["Invoice"], since=datetime.now(timezone.utc) - timedelta(days=31))
+
+
+@pytest.mark.asyncio
+async def test_full_sync_indexes_selected_categories_and_removes_deselected_ones():
+    qb = QuickBooksIntegration(SourceEnum.quickbooks, AsyncMock())
+    qb.credential_id = "credential"
+    qb.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Customer"]))
+    qb.load_sync_cursors = AsyncMock(return_value={})
+    qb.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value={"Invoice/9": object()}))
+    client = SimpleNamespace()
+
+    async def pages(entity):
+        assert entity == "Customer"
+        yield [{"Id": "7", "DisplayName": "Acme"}]
+
+    client.query_pages = pages
+
+    @asynccontextmanager
+    async def session(*_):
+        yield client
+
+    qb.session = session
+    changes, state = await qb.files_discovery()
+    assert {(row.reference, row.change_kind) for row in changes} == {
+        ("Customer/7", ChangeKind.ADDED), ("Invoice/9", ChangeKind.REMOVED),
+    }
+    assert state["quickbooks_roots"] == ["Customer"]
+
+
+@pytest.mark.asyncio
+async def test_cdc_removes_deleted_record_without_full_scan():
+    qb = QuickBooksIntegration(SourceEnum.quickbooks, AsyncMock())
+    qb.credential_id = "credential"
+    qb.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Customer"]))
+    qb.load_sync_cursors = AsyncMock(return_value={
+        "quickbooks_last_scan_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+        "quickbooks_roots": ["Customer"],
+    })
+    qb.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value={"Customer/7": object()}))
+    client = SimpleNamespace(changes=AsyncMock(return_value={
+        "CDCResponse": [{"QueryResponse": [{"Customer": [{"Id": "7", "status": "Deleted"}]}]}],
+    }))
+
+    @asynccontextmanager
+    async def session(*_):
+        yield client
+
+    qb.session = session
+    changes, _ = await qb.files_discovery()
+    assert [(row.reference, row.change_kind) for row in changes] == [("Customer/7", ChangeKind.REMOVED)]
+
+
+@pytest.mark.asyncio
+async def test_invoice_write_requires_existing_item_and_uses_selected_realm():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"Invoice": {"Id": "12"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        qb = client(http, lambda *_: None)
+        with pytest.raises(ValueError, match="item ID"):
+            await qb.create_invoice("5", [{"amount": 12.5}])
+        assert requests == []
+        result = await qb.create_invoice("5", [{"item_id": "7", "amount": "12.50"}])
+    assert result["Id"] == "12"
+    assert requests[0].method == "POST"
+    assert requests[0].url.path == "/v3/company/123/invoice"
+    assert requests[0].headers["Authorization"] == "Bearer old"
+    assert b'"CustomerRef":{"value":"5"}' in requests[0].content
+
+
+@pytest.mark.asyncio
+async def test_customer_sparse_update_uses_latest_sync_token():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"Customer": {"Id": "5", "SyncToken": "9"}})
+        return httpx.Response(200, json={"Customer": {"Id": "5", "SyncToken": "10"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        result = await client(http, lambda *_: None).update_customer("5", display_name="New name")
+    assert result["SyncToken"] == "10"
+    assert json.loads(requests[1].content) == {"Id": "5", "SyncToken": "9", "sparse": True, "DisplayName": "New name"}
