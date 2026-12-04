@@ -1,0 +1,69 @@
+"""The official server URL and OAuth metadata are a network trust boundary."""
+
+import httpx
+import pytest
+
+from q99_utils.integrations.sources.zoho_mcp import authorization_url, discover, server_url
+
+
+URL = "https://sample-123.zohomcp.com/mcp/server-key/message"
+ORIGIN = "https://sample-123.zohomcp.com"
+
+
+@pytest.mark.parametrize("value", [
+    "http://sample-123.zohomcp.com/mcp/key/message",
+    "https://sample-123.zohomcp.com.evil.test/mcp/key/message",
+    "https://user@sample-123.zohomcp.com/mcp/key/message",
+    "https://sample-123.zohomcp.com/mcp/key/message?next=evil",
+    "https://127.0.0.1/mcp/key/message",
+])
+def test_rejects_non_zoho_or_ambiguous_urls(value):
+    with pytest.raises(ValueError):
+        server_url(value)
+
+
+async def test_discovers_only_matching_zoho_endpoints_and_safe_scopes():
+    def response(request):
+        if request.url.path.endswith("oauth-protected-resource"):
+            return httpx.Response(200, json={
+                "resource": URL, "authorization_servers": [ORIGIN],
+                "scopes_supported": ["ZohoMCP.tool.execute", "zohocrm.modules.read",
+                                     "zohocrm.modules.create", "zohocrm.modules.delete"],
+            })
+        return httpx.Response(200, json={
+            "issuer": ORIGIN,
+            "authorization_endpoint": "https://mcp.zoho.com/oauth",
+            "token_endpoint": "https://mcp.zoho.com/token",
+            "registration_endpoint": "https://mcp.zoho.com/register",
+            "scopes_supported": ["ZohoMCP.tool.execute", "zohocrm.modules.read",
+                                 "zohocrm.modules.create", "zohocrm.modules.delete"],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as http:
+        oauth = await discover(http, URL)
+    assert oauth.resource == URL
+    assert set(oauth.scopes.split()) == {
+        "ZohoMCP.tool.execute", "zohocrm.modules.read", "zohocrm.modules.create",
+    }
+    url, verifier = authorization_url(oauth, "client", "http://localhost/callback", "state")
+    assert "code_challenge_method=S256" in url and "zohocrm.modules.delete" not in url
+    assert len(verifier) > 40
+
+
+async def test_rejects_metadata_that_redirects_oauth_to_another_host():
+    def response(request):
+        if request.url.path.endswith("oauth-protected-resource"):
+            return httpx.Response(200, json={
+                "resource": URL, "authorization_servers": [ORIGIN],
+                "scopes_supported": ["ZohoMCP.tool.execute", "zohocrm.modules.read"],
+            })
+        return httpx.Response(200, json={
+            "issuer": ORIGIN, "authorization_endpoint": "https://evil.test/auth",
+            "token_endpoint": "https://mcp.zoho.com/token",
+            "registration_endpoint": "https://mcp.zoho.com/register",
+            "scopes_supported": ["ZohoMCP.tool.execute", "zohocrm.modules.read"],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as http:
+        with pytest.raises(ValueError, match="unsupported OAuth endpoint"):
+            await discover(http, URL)

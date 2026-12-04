@@ -36,6 +36,9 @@ class OnboardingData(BaseModel):
     mailbox_address: str | None = Field(default=None)
     zoho_org_id: str | None = Field(default=None)
     zoho_accounts_url: str | None = Field(default=None)
+    mcp_url: str | None = Field(default=None)
+    mcp_server_hash: str | None = Field(default=None)
+    mcp_expires_at: str | None = Field(default=None)
     pubsub_topic: str | None = Field(default=None)
     pubsub_audience: str | None = Field(default=None)
 
