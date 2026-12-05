@@ -82,6 +82,18 @@ class SourceIntegrationInterface:
             }
         )
 
+    async def reload_with_company_app(self) -> OnboardingData:
+        return await self.with_company_app(await self.get_credentials())
+
+    def has_more_discovery_pages(self, cursors: dict | None) -> bool:
+        return False
+
+    def discovery_metrics(self, cursors: dict | None) -> dict:
+        return {}
+
+    async def discovery_succeeded(self) -> None:
+        pass
+
     async def persist_tokens(self, credentials: OnboardingData) -> None:
         """Store a refreshed token, so a rotated one does not leave the saved one dead."""
         if not self.credential_id:

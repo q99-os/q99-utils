@@ -11,11 +11,17 @@ from q99_utils.models import (
 )
 
 class UserManagerSDK:
-    def __init__(self, access_token: str | None = None, *, api_key: str | None = None) -> None:
+    def __init__(
+        self, access_token: str | None = None, *, api_key: str | None = None,
+        delegated_user_token: str | None = None,
+    ) -> None:
         if access_token and api_key:
             raise ValueError("Pass either access_token or api_key, not both")
+        if delegated_user_token and not api_key:
+            raise ValueError("A delegated user token requires a service API key")
         self.access_token = access_token
         self.api_key = api_key
+        self.delegated_user_token = delegated_user_token
         self.agent: str | None = None
         self.engine_key: str | None = None
         self._client = httpx.AsyncClient(timeout=30.0)
@@ -42,6 +48,8 @@ class UserManagerSDK:
             headers["Authorization"] = self.access_token
         elif self.api_key:
             headers["Authorization"] = f"Api-Key {self.api_key}"
+        if self.delegated_user_token:
+            headers["X-Delegated-User-Token"] = self.delegated_user_token
         if self.agent:
             headers["X-Q99-Agent"] = self.agent
             if self.access_token and self.engine_key:
@@ -108,12 +116,17 @@ class UserManagerSDK:
         patch_url = f"{USER_MANAGER_URL}/v1/credentials/{credential_id}/"
         return await self._request(method="PATCH", url=patch_url, json={"root_folders": root_folders})
 
-    async def update_sync_state(self, credential_id: str, sync_cursors: dict, last_sync: str):
+    async def update_sync_state(
+        self, credential_id: str, sync_cursors: dict, last_sync: str | None = None,
+    ):
         patch_url = f"{USER_MANAGER_URL}/v1/credentials/{credential_id}/"
+        payload = {"sync_cursors": sync_cursors}
+        if last_sync is not None:
+            payload["last_sync"] = last_sync
         return await self._request(
             method="PATCH",
             url=patch_url,
-            json={"sync_cursors": sync_cursors, "last_sync": last_sync},
+            json=payload,
         )
 
     async def activate_credential(self, credential_id:str):

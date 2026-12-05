@@ -1,0 +1,8 @@
+# Webex Company index: access and recovery
+
+QuantOS indexes supported space attachments and meeting transcripts through a customer-authorized Compliance Officer grant. It does not index chat message text.
+
+- Attachment access follows current Webex space membership. Membership is checked again after the event pages finish, including for files already indexed. If Webex cannot read membership due to a transient failure, discovery fails and keeps the last known access state.
+- Transcript access is limited to the meeting host. The creation event supplies `hostEmail`; when absent, QuantOS looks up the meeting and skips the transcript if it still cannot establish a host. After the event pages finish, discovery rechecks known transcripts and their hosts, removing unavailable transcripts and updating changed host permissions. It also rotates through up to 100 known transcript bodies per run to detect later text edits without downloading every transcript on every sync. The transcript API does not expose a list of people with whom a host shared the transcript, so QuantOS cannot mirror that additional access.
+- A lost Compliance Officer grant or a 403 on organizational events requests marks the connection as needing reconnection. Existing indexed data retains its last known access state, as it does for other document sources with broken credentials.
+- Webex requires Pro Pack for compliance events older than 90 days. When a saved cursor falls outside the accessible window, discovery restarts at the earliest accessible time. Events and transcripts older than that window cannot be recovered through this flow.

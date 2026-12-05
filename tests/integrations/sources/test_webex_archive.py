@@ -1,0 +1,741 @@
+import hashlib
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from q99_utils.enums import IntegrationTypeEnum, SourceEnum
+from q99_utils.integrations.core import IntegrationContext
+from q99_utils.integrations.core.exceptions import AccessDenied, IntegrationError, ResourceNotFound
+from q99_utils.integrations.ports.files import IndexedFile
+from q99_utils.integrations.sources.webex_archive import WebexArchiveIntegration, UNMAPPED
+from q99_utils.integrations.sources.webex_client import WebexClient, WebexContentTooLarge, WebexContentUnscannable
+from q99_utils.models import OnboardingData, PermissionTokens
+
+
+def integration(known=None):
+    store = AsyncMock()
+    store.indexed_files.return_value = known or {}
+    item = WebexArchiveIntegration(
+        source=SourceEnum.webex_archive, um_sdk=AsyncMock(),
+        context=IntegrationContext(file_store=store),
+    )
+    item.credential_id = "company-credential"
+    item.load_sync_cursors = AsyncMock(return_value={})
+    return item
+
+
+def page(items, next_url=None):
+    headers = {"Link": f'<{next_url}>; rel="next"'} if next_url else {}
+    return httpx.Response(200, json={"items": items}, headers=headers)
+
+
+def attach_client(item, client, *, preserve_pages=False):
+    if not preserve_pages:
+        responses = (list(client._request.side_effect) if client._request.side_effect is not None
+                     else [client._request.return_value])
+        event_response = responses[0]
+        membership_response = responses[1] if len(responses) > 1 else page([])
+
+        async def request(path, *, params=None, absolute_url=None, **kwargs):
+            if path == "/memberships":
+                if isinstance(membership_response, Exception):
+                    raise membership_response
+                return membership_response
+            if path == "/events":
+                events = event_response.json()["items"]
+                return page([event for event in events if
+                             event.get("resource") == params["resource"] and
+                             event.get("type") == params["type"]])
+            return event_response
+
+        client._request = AsyncMock(side_effect=request)
+    item.client = AsyncMock(return_value=client)
+
+
+@pytest.mark.asyncio
+async def test_archive_uses_its_own_company_app_credentials():
+    provider = AsyncMock()
+    provider.app_credentials.return_value = {
+        "client_id": "current-app", "client_secret": "current-secret",
+    }
+    item = WebexArchiveIntegration(
+        source=SourceEnum.webex_archive, um_sdk=AsyncMock(),
+        context=IntegrationContext(company_app=provider),
+    )
+    saved = OnboardingData(
+        source=SourceEnum.webex_archive,
+        integration_type=IntegrationTypeEnum.file_system,
+        api_key="org-token", refresh_token="org-refresh",
+        client_id="old-app", client_secret="old-secret",
+    )
+
+    client = await item.client(saved)
+
+    provider.app_credentials.assert_not_awaited()
+    assert (client.credentials.client_id, client.credentials.client_secret) == (
+        "old-app", "old-secret",
+    )
+
+
+@pytest.mark.asyncio
+async def test_connection_validates_refresh_pair_before_accepting_access_token():
+    item = integration()
+    client = AsyncMock()
+    client._json.return_value = {"items": []}
+    attach_client(item, client)
+
+    await item.test_connection()
+
+    client._refresh.assert_awaited_once()
+    client._json.assert_awaited_once_with("/events", params={"max": 1})
+
+
+@pytest.mark.asyncio
+async def test_connection_test_refreshes_with_its_stored_company_secret(monkeypatch):
+    provider = AsyncMock()
+    provider.app_credentials.return_value = {"client_id": "current-app", "client_secret": "current-secret"}
+    item = WebexArchiveIntegration(
+        source=SourceEnum.webex_archive, um_sdk=AsyncMock(),
+        context=IntegrationContext(company_app=provider),
+    )
+    data = OnboardingData(
+        source=SourceEnum.webex_archive, integration_type=IntegrationTypeEnum.file_system,
+        api_key="old-access", refresh_token="old-refresh",
+        client_id="old-app", client_secret="old-secret",
+    )
+    real_client = httpx.AsyncClient
+
+    def respond(request):
+        if request.url.path == "/v1/access_token":
+            assert b"old-secret" in request.content
+            return httpx.Response(200, json={"access_token": "new-access", "refresh_token": "new-refresh"})
+        return httpx.Response(200, json={"items": []})
+
+    monkeypatch.setattr(
+        "q99_utils.integrations.sources.webex_client.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    await item.test_connection(data)
+
+    assert (data.api_key, data.refresh_token) == ("new-access", "new-refresh")
+    provider.app_credentials.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connection_test_saves_the_final_pair_after_a_second_refresh(monkeypatch):
+    provider = AsyncMock()
+    provider.app_credentials.return_value = {"client_id": "app", "client_secret": "secret"}
+    item = WebexArchiveIntegration(
+        source=SourceEnum.webex_archive, um_sdk=AsyncMock(),
+        context=IntegrationContext(company_app=provider),
+    )
+    data = OnboardingData(
+        source=SourceEnum.webex_archive, integration_type=IntegrationTypeEnum.file_system,
+        api_key="old", refresh_token="old-refresh",
+        client_id="app", client_secret="secret",
+    )
+    real_client = httpx.AsyncClient
+    refreshes = 0
+
+    def respond(request):
+        nonlocal refreshes
+        if request.url.path == "/v1/access_token":
+            refreshes += 1
+            return httpx.Response(200, json={
+                "access_token": f"access-{refreshes}", "refresh_token": f"refresh-{refreshes}",
+            })
+        if request.headers["Authorization"] == "Bearer access-1":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"items": []})
+
+    monkeypatch.setattr(
+        "q99_utils.integrations.sources.webex_client.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+
+    await item.test_connection(data)
+
+    assert refreshes == 2
+    assert (data.api_key, data.refresh_token) == ("access-2", "refresh-2")
+
+
+@pytest.mark.asyncio
+async def test_discovery_reads_events_message_file_and_membership_over_http(monkeypatch):
+    item = integration()
+    file_url = "https://webexapis.com/v1/contents/f1"
+    calls = []
+
+    def respond(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v1/events":
+            params = request.url.params
+            if params.get("resource") == "messages" and params.get("type") == "created":
+                return page([{
+                    "resource": "messages", "type": "created", "created": "2026-11-20T10:00:00Z",
+                    "data": {"id": "m1", "roomId": "r1", "files": [file_url]},
+                }])
+            return page([])
+        if request.url.path == "/v1/messages/m1":
+            return httpx.Response(200, json={"files": [file_url]})
+        if request.url.path == "/v1/contents/f1" and request.method == "HEAD":
+            return httpx.Response(200, headers={
+                "Content-Disposition": 'attachment; filename="inspection.pdf"',
+                "Content-Length": "1024", "Content-Type": "application/pdf",
+            })
+        if request.url.path == "/v1/memberships":
+            return page([{"personEmail": "alice@example.com"}])
+        raise AssertionError(f"Unexpected Webex request: {request.method} {request.url}")
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "q99_utils.integrations.sources.webex_client.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    item.client = AsyncMock(return_value=WebexClient(OnboardingData(
+        source=SourceEnum.webex_archive, integration_type=IntegrationTypeEnum.file_system,
+        api_key="company-token", refresh_token="refresh", client_id="app", client_secret="secret",
+    )))
+
+    files, cursor = await item.files_discovery()
+
+    assert [(file.name, file.permissions) for file in files] == [
+        ("inspection.pdf", [PermissionTokens.email("alice@example.com")]),
+    ]
+    assert cursor["webex_events_from"]
+    assert calls.count(("GET", "/v1/events")) == 3
+    assert ("GET", "/v1/messages/m1") in calls
+    assert ("HEAD", "/v1/contents/f1") in calls
+    assert ("GET", "/v1/memberships") in calls
+
+
+@pytest.mark.asyncio
+async def test_attachment_discovery_uses_room_membership_not_message_text():
+    item = integration()
+    client = AsyncMock()
+    client._request.side_effect = [
+        page([{
+            "resource": "messages", "type": "created", "created": "2026-11-20T10:00:00Z",
+            "data": {"id": "m1", "roomId": "r1", "text": "Do not index this text", "files": ["https://webexapis.com/v1/contents/f1"]},
+        }]),
+        page([{"personEmail": "alice@example.com"}, {"personEmail": "bob@example.com"}]),
+    ]
+    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/f1"]}
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="inspection.pdf"',
+        "content_length": "1024", "content_type": "application/pdf",
+    }
+    attach_client(item, client)
+    found, cursor = await item.files_discovery()
+    assert len(found) == 1
+    assert found[0].name == "inspection.pdf"
+    assert found[0].permissions == [
+        PermissionTokens.email("alice@example.com"),
+        PermissionTokens.email("bob@example.com"),
+    ]
+    assert "Do not index this text" not in found[0].model_dump_json()
+    assert "webex_events_from" in cursor
+
+
+@pytest.mark.asyncio
+async def test_event_file_links_are_checked_against_current_message():
+    item = integration()
+    client = AsyncMock()
+    client._request.side_effect = [
+        page([{
+            "resource": "messages", "type": "created",
+            "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/f1"]},
+        }]),
+        page([{"personEmail": "alice@example.com"}]),
+    ]
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="report.pdf"',
+        "content_length": "50", "content_type": "application/pdf",
+    }
+    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/f1"]}
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [file.name for file in found] == ["report.pdf"]
+    client._json.assert_awaited_once_with("/messages/m1")
+
+
+@pytest.mark.asyncio
+async def test_older_creation_event_cannot_restore_a_removed_attachment():
+    item = integration()
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "messages", "type": "created",
+        "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/old"]},
+    }])
+    client._json.return_value = {"files": []}
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert found == []
+    client.file_details.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_text_only_message_edit_keeps_attachment_without_extra_get():
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
+    client = AsyncMock()
+    client._request.side_effect = [page([
+        {"resource": "messages", "type": "updated", "data": {"id": "m1", "roomId": "r1"}},
+    ]), page([])]
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert found == []
+    client._json.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ResourceNotFound("Gone"), AccessDenied("Forbidden")])
+async def test_unavailable_attachment_and_transcript_do_not_block_event_checkpoint(error):
+    item = integration()
+    client = AsyncMock()
+    client._request.return_value = page([
+        {
+            "resource": "messages", "type": "created",
+            "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/gone"]},
+        },
+        {
+            "resource": "meetingTranscripts", "type": "created",
+            "data": {"id": "t1", "meetingId": "meeting1", "hostEmail": "host@example.com"},
+        },
+    ])
+    client.file_details.side_effect = error
+    client.download.side_effect = error
+    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/gone"]}
+    attach_client(item, client)
+
+    found, cursor = await item.files_discovery()
+
+    assert found == []
+    assert "webex_events_from" in cursor
+    assert "webex_events_next" not in cursor
+    assert cursor["webex_skipped"] == {"unavailable": 2}
+
+
+@pytest.mark.asyncio
+async def test_oversized_transcript_does_not_block_later_events():
+    item = integration()
+    client = AsyncMock()
+    client._request.side_effect = [
+        page([
+            {"resource": "meetingTranscripts", "type": "created",
+             "data": {"id": "large", "meetingId": "meeting1", "hostEmail": "host@example.com"}},
+            {"resource": "messages", "type": "created",
+             "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/f1"]}},
+        ]),
+        page([{"personEmail": "reader@example.com"}]),
+    ]
+    client.download.side_effect = WebexContentTooLarge("Webex content exceeds the indexing limit.")
+    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/f1"]}
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="report.pdf"',
+        "content_length": "50", "content_type": "application/pdf",
+    }
+    attach_client(item, client)
+
+    found, cursor = await item.files_discovery()
+
+    assert [file.name for file in found] == ["report.pdf"]
+    assert "webex_events_from" in cursor
+    assert cursor["webex_skipped"] == {"oversized": 1}
+
+
+@pytest.mark.asyncio
+async def test_unscannable_attachment_does_not_block_other_files():
+    item = integration()
+    client = AsyncMock()
+    client._request.side_effect = [
+        page([{"resource": "messages", "type": "created",
+               "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/report"]}}]),
+        page([{"personEmail": "reader@example.com"}]),
+    ]
+    client._json.return_value = {"files": [
+        "https://webexapis.com/v1/contents/unscannable",
+        "https://webexapis.com/v1/contents/report",
+    ]}
+    client.file_details.side_effect = [
+        WebexContentUnscannable("Webex cannot scan this content."),
+        {"content_disposition": 'attachment; filename="report.pdf"',
+         "content_length": "50", "content_type": "application/pdf"},
+    ]
+    attach_client(item, client)
+
+    found, cursor = await item.files_discovery()
+
+    assert [file.name for file in found] == ["report.pdf"]
+    assert "webex_events_from" in cursor
+    assert cursor["webex_skipped"] == {"unavailable": 1}
+
+
+@pytest.mark.asyncio
+async def test_unsupported_attachment_is_counted_without_indexing():
+    item = integration()
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "messages", "type": "created",
+        "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/image"]},
+    }])
+    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/image"]}
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="photo.png"',
+        "content_length": "50", "content_type": "image/png",
+    }
+    attach_client(item, client)
+
+    found, cursor = await item.files_discovery()
+
+    assert found == []
+    assert cursor["webex_skipped"] == {"unsupported_format": 1}
+
+
+@pytest.mark.asyncio
+async def test_missing_membership_fails_closed():
+    item = integration()
+    client = AsyncMock()
+    client._request.side_effect = [
+        page([{"resource": "messages", "type": "created", "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/f1"]}}]),
+        page([]),
+    ]
+    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/f1"]}
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="a.pdf"', "content_length": "50",
+    }
+    attach_client(item, client)
+    found, _ = await item.files_discovery()
+    assert found[0].permissions == [UNMAPPED]
+
+
+@pytest.mark.asyncio
+async def test_transient_membership_failure_does_not_change_permissions():
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Ff1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("alice@example.com")])})
+    client = AsyncMock()
+    client._request.side_effect = [page([]), IntegrationError("Webex request failed (429).")]
+    attach_client(item, client)
+
+    with pytest.raises(IntegrationError, match="429"):
+        await item.files_discovery()
+
+
+@pytest.mark.asyncio
+async def test_saved_cursor_is_clamped_to_provider_retention_window():
+    item = integration()
+    item.load_sync_cursors = AsyncMock(return_value={
+        "webex_events_from": "2020-01-01T00:00:00Z",
+        "webex_events_next": "https://webexapis.com/v1/events?after=expired",
+        "webex_events_to": "2020-01-02T00:00:00Z",
+    })
+    client = AsyncMock()
+    client._request.return_value = page([])
+    attach_client(item, client)
+
+    _, cursor = await item.files_discovery()
+
+    assert "webex_events_next" not in cursor
+    assert datetime.fromisoformat(cursor["webex_events_from"]) >= datetime.now(timezone.utc) - timedelta(days=91)
+    first = client._request.await_args_list[0]
+    assert first.kwargs["params"]["resource"] == "messages"
+    assert first.kwargs["params"]["type"] == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_membership_removal_updates_permissions_without_waiting_for_its_event():
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Ff1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("alice@example.com")])})
+    client = AsyncMock()
+    client._request.side_effect = [
+        page([]),
+        page([]),
+    ]
+    attach_client(item, client)
+    found, _ = await item.files_discovery()
+    assert len(found) == 1
+    assert found[0].change_kind == "permissions_changed"
+    assert found[0].permissions == [UNMAPPED]
+
+
+@pytest.mark.asyncio
+async def test_transcript_is_host_only_and_noise_is_cleaned():
+    item = integration()
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "meetingTranscripts", "type": "created", "created": "2026-11-20T10:00:00Z",
+        "data": {"id": "t1", "meetingId": "meeting1", "hostEmail": "Host@Example.com"},
+    }])
+    client.download.return_value = b"Alice: We approved the inspection plan.\nAlice: We approved the inspection plan.\nBob: I will send the report tomorrow."
+    attach_client(item, client)
+    found, _ = await item.files_discovery()
+    assert len(found) == 1
+    assert found[0].permissions == ["email:host@example.com"]
+    assert found[0].mime_type == "text/plain"
+    client.download.assert_awaited_once_with(
+        "https://webexapis.com/v1/meetingTranscripts/t1/download?meetingId=meeting1&format=txt",
+        5 * 1024 * 1024,
+    )
+
+
+@pytest.mark.asyncio
+async def test_transcript_without_event_host_reads_meeting_host_or_skips():
+    item = integration()
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "meetingTranscripts", "type": "created",
+        "data": {"id": "t1", "meetingId": "meeting1"},
+    }])
+    client._json.return_value = {"hostEmail": "host@example.com"}
+    client.download.return_value = b"Alice: We approved the inspection plan. Bob: I will send the report tomorrow."
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [file.permissions for file in found] == [["email:host@example.com"]]
+    client._json.assert_awaited_once_with("/admin/meetings/meeting1")
+
+    client._json.return_value = {}
+    found, cursor = await item.files_discovery()
+    assert found == []
+    assert cursor["webex_skipped"]["missing_host"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available,missing_meeting,expected_kind", [
+    (False, False, "removed"), (True, False, "permissions_changed"),
+    (True, True, "permissions_changed"),
+])
+async def test_known_transcript_rechecks_availability_and_host(
+    monkeypatch, available, missing_meeting, expected_kind,
+):
+    ref = "meeting/meeting1/transcript/t1"
+    transcript = b"The team agreed to review the customer migration plan next week."
+    digest = hashlib.sha256(transcript).hexdigest()
+    item = integration({ref: IndexedFile(None, digest, [PermissionTokens.email("old@example.com")])})
+    real_client = httpx.AsyncClient
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        if request.url.path == "/v1/events":
+            return page([])
+        if request.url.path == "/v1/meetingTranscripts":
+            assert request.url.params["meetingId"] == "meeting1"
+            return page([{"id": "t1"}] if available else [])
+        if request.url.path == "/v1/admin/meetings/meeting1":
+            if missing_meeting:
+                return httpx.Response(404)
+            return httpx.Response(200, json={"hostEmail": "new@example.com"})
+        if request.url.path == "/v1/meetingTranscripts/t1/download":
+            return httpx.Response(200, content=transcript)
+        raise AssertionError(f"Unexpected Webex request: {request.url}")
+
+    monkeypatch.setattr(
+        "q99_utils.integrations.sources.webex_client.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    item.client = AsyncMock(return_value=WebexClient(OnboardingData(
+        source=SourceEnum.webex_archive, integration_type=IntegrationTypeEnum.file_system,
+        api_key="company-token", refresh_token="refresh", client_id="app", client_secret="secret",
+    )))
+
+    found, _ = await item.files_discovery()
+
+    assert [file.change_kind for file in found] == [expected_kind]
+    if available:
+        expected = [UNMAPPED] if missing_meeting else [PermissionTokens.email("new@example.com")]
+        assert found[0].permissions == expected
+    assert calls.count("/v1/meetingTranscripts") == 1
+    assert ("/v1/admin/meetings/meeting1" in calls) is available
+
+
+@pytest.mark.asyncio
+async def test_transcript_page_failure_cannot_remove_a_known_transcript(monkeypatch):
+    ref = "meeting/meeting1/transcript/t2"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
+    real_client = httpx.AsyncClient
+
+    def respond(request):
+        if request.url.path == "/v1/events":
+            return page([])
+        if request.url.path == "/v1/meetingTranscripts" and "after" not in request.url.params:
+            return page([{"id": "t1"}], "https://webexapis.com/v1/meetingTranscripts?after=page2")
+        if request.url.path == "/v1/meetingTranscripts" and request.url.params.get("after") == "page2":
+            return httpx.Response(404)
+        raise AssertionError(f"Unexpected Webex request: {request.url}")
+
+    monkeypatch.setattr(
+        "q99_utils.integrations.sources.webex_client.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    item.client = AsyncMock(return_value=WebexClient(OnboardingData(
+        source=SourceEnum.webex_archive, integration_type=IntegrationTypeEnum.file_system,
+        api_key="company-token", refresh_token="refresh", client_id="app", client_secret="secret",
+    )))
+
+    with pytest.raises(ResourceNotFound):
+        await item.files_discovery()
+
+
+@pytest.mark.asyncio
+async def test_known_transcript_text_edit_is_rediscovered():
+    old_text = b"We agreed to release the report on Monday after the final review."
+    new_text = b"We agreed to release the report on Tuesday after the final review."
+    ref = "meeting/meeting1/transcript/t1"
+    host = PermissionTokens.email("host@example.com")
+    item = integration({ref: IndexedFile(None, hashlib.sha256(old_text).hexdigest(), [host])})
+    client = AsyncMock()
+
+    async def request(path, *, params=None, **kwargs):
+        return page([{"id": "t1"}]) if path == "/meetingTranscripts" else page([])
+
+    client._request.side_effect = request
+    client._json.return_value = {"hostEmail": "host@example.com"}
+    client.download.return_value = new_text
+    item.client = AsyncMock(return_value=client)
+
+    found, _ = await item.files_discovery()
+
+    assert len(found) == 1
+    assert found[0].change_kind == "updated"
+    assert found[0].content_hash == hashlib.sha256(new_text).hexdigest()
+    assert found[0].permissions == [host]
+
+
+@pytest.mark.asyncio
+async def test_known_reconciliation_waits_until_event_pages_finish():
+    ref = "meeting/meeting1/transcript/t1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
+    client = AsyncMock()
+    client._request.return_value = page([], "https://webexapis.com/v1/events?after=page2")
+    item.client = AsyncMock(return_value=client)
+
+    found, cursor = await item.files_discovery(max_event_pages=1)
+
+    assert found == []
+    assert cursor["webex_events_next"]
+    client._request.assert_awaited_once()
+    client._json.assert_not_awaited()
+    client.download.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_transcript_text_rechecks_rotate_in_bounded_batches(monkeypatch):
+    monkeypatch.setattr("q99_utils.integrations.sources.webex_archive.MAX_TRANSCRIPT_RECHECKS", 1)
+    transcript = b"The team agreed to review the customer migration plan next week."
+    digest = hashlib.sha256(transcript).hexdigest()
+    refs = [f"meeting/meeting1/transcript/t{number}" for number in (1, 2)]
+    known = {ref: IndexedFile(None, digest, [PermissionTokens.email("host@example.com")]) for ref in refs}
+    item = integration(known)
+    client = AsyncMock()
+
+    async def request(path, *, params=None, **kwargs):
+        return page([{"id": "t1"}, {"id": "t2"}]) if path == "/meetingTranscripts" else page([])
+
+    client._request.side_effect = request
+    client._json.return_value = {"hostEmail": "host@example.com"}
+    client.download.return_value = transcript
+    item.client = AsyncMock(return_value=client)
+
+    first, cursor = await item.files_discovery()
+    assert first == []
+    assert cursor["webex_transcript_recheck_after"] == refs[0]
+    assert client.download.await_count == 1
+
+    item.load_sync_cursors.return_value = cursor
+    second, cursor = await item.files_discovery()
+    assert second == []
+    assert "webex_transcript_recheck_after" not in cursor
+    assert client.download.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_transcript_recheck_denied_keeps_the_previous_access_state(monkeypatch):
+    ref = "meeting/meeting1/transcript/t1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
+    real_client = httpx.AsyncClient
+
+    def respond(request):
+        if request.url.path == "/v1/events":
+            return page([])
+        if request.url.path == "/v1/meetingTranscripts":
+            return httpx.Response(403)
+        raise AssertionError(f"Unexpected Webex request: {request.url}")
+
+    monkeypatch.setattr(
+        "q99_utils.integrations.sources.webex_client.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    item.client = AsyncMock(return_value=WebexClient(OnboardingData(
+        source=SourceEnum.webex_archive, integration_type=IntegrationTypeEnum.file_system,
+        api_key="company-token", refresh_token="refresh", client_id="app", client_secret="secret",
+    )))
+
+    with pytest.raises(AccessDenied):
+        await item.files_discovery()
+
+
+@pytest.mark.asyncio
+async def test_paginated_window_keeps_next_link_for_later_run():
+    item = integration()
+    client = AsyncMock()
+    client._request.side_effect = [
+        page([], "https://webexapis.com/v1/events?after=page2"),
+        page([], "https://webexapis.com/v1/events?after=page3"),
+    ]
+    attach_client(item, client, preserve_pages=True)
+    _, cursor = await item.files_discovery(max_event_pages=2)
+    assert cursor["webex_events_next"] == "https://webexapis.com/v1/events?after=page3"
+    assert cursor["webex_events_to"]
+
+
+@pytest.mark.asyncio
+async def test_skipped_counts_continue_across_partial_window():
+    item = integration()
+    item.load_sync_cursors = AsyncMock(return_value={
+        "webex_events_next": "https://webexapis.com/v1/events?after=page3",
+        "webex_events_from": "2026-11-01T00:00:00Z",
+        "webex_events_to": "2026-11-20T00:00:00Z",
+        "webex_skipped": {"unavailable": 2},
+    })
+    client = AsyncMock()
+    client._request.return_value = page([])
+    attach_client(item, client)
+
+    _, cursor = await item.files_discovery()
+
+    assert "webex_events_next" not in cursor
+    assert cursor["webex_skipped"] == {"unavailable": 2}
+
+
+@pytest.mark.asyncio
+async def test_deleted_message_stays_suppressed_across_partial_windows():
+    item = integration()
+    item.load_sync_cursors = AsyncMock(return_value={
+        "webex_events_next": "https://webexapis.com/v1/events?after=page3",
+        "webex_events_from": "2026-11-01T00:00:00Z",
+        "webex_events_to": "2026-11-20T00:00:00Z",
+        "webex_deleted_messages": ["room/r1/message/m1/attachment/"],
+    })
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "messages", "type": "created",
+        "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/f1"]},
+    }])
+    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/f1"]}
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="a.pdf"', "content_length": "50",
+    }
+    attach_client(item, client)
+    found, cursor = await item.files_discovery()
+    assert found == []
+    assert "webex_deleted_messages" not in cursor
