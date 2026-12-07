@@ -153,6 +153,24 @@ async def test_repeated_unauthorized_response_requires_reconnection():
 
 
 @pytest.mark.asyncio
+async def test_rate_limit_waits_then_retries_without_refreshing(monkeypatch):
+    requests = []
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"CompanyInfo": {"Id": "123"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        assert (await client(http, AsyncMock()).company_info())["Id"] == "123"
+    assert len(requests) == 2
+    sleep.assert_awaited_once_with(60)
+
+
+@pytest.mark.asyncio
 async def test_malformed_refresh_response_is_not_saved():
     def respond(request):
         if request.url.path.endswith("/tokens/bearer"):
@@ -167,11 +185,19 @@ async def test_malformed_refresh_response_is_not_saved():
 
 
 @pytest.mark.asyncio
-async def test_wrong_company_and_faults_are_rejected():
+async def test_company_info_object_id_differs_from_realm_id():
     async with httpx.AsyncClient(transport=httpx.MockTransport(
-        lambda _: httpx.Response(200, json={"CompanyInfo": {"Id": "other"}})
+        lambda _: httpx.Response(200, json={"CompanyInfo": {"Id": "1", "CompanyName": "Sandbox"}})
     )) as http:
-        with pytest.raises(IntegrationError, match="wrong company"):
+        assert (await client(http, lambda *_: None).company_info())["Id"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_malformed_company_info_and_faults_are_rejected():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"CompanyInfo": {"CompanyName": "Sandbox"}})
+    )) as http:
+        with pytest.raises(IntegrationError, match="invalid company information"):
             await client(http, lambda *_: None).company_info()
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(

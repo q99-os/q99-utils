@@ -39,6 +39,7 @@ API_HOSTS = {
 ENTITIES = frozenset({"Customer", "Invoice", "Vendor", "Bill", "Purchase", "Account", "Item"})
 REPORTS = frozenset({"ProfitAndLoss", "BalanceSheet", "CashFlow"})
 PAGE_SIZE = 1000
+THROTTLE_WAIT_SECONDS = 60
 DOCUMENT_FIELDS = {
     "Customer": ("DisplayName", "CompanyName", "GivenName", "FamilyName", "PrimaryEmailAddr",
                  "PrimaryPhone", "BillAddr", "Balance", "Active", "Notes"),
@@ -179,7 +180,9 @@ class QuickBooksClient:
 
     async def _request(self, method: str, path: str, *, params: dict | None = None,
                        payload: dict | None = None) -> dict:
-        for attempt in range(2):
+        refreshed = False
+        throttled = False
+        while True:
             token = self.access_token
             response = await self.http.request(
                 method,
@@ -189,12 +192,17 @@ class QuickBooksClient:
                 headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             )
             if response.status_code == 401:
-                if attempt:
+                if refreshed:
                     raise CredentialExpired("Reconnect QuickBooks to continue.", source="quickbooks")
                 await self._refresh(token)
+                refreshed = True
+                continue
+            if response.status_code == 429 and not throttled:
+                # Intuit asks clients to wait 60 seconds after a rate-limit response.
+                await asyncio.sleep(THROTTLE_WAIT_SECONDS)
+                throttled = True
                 continue
             return _response_body(response)
-        raise AssertionError("unreachable")
 
     async def _get(self, path: str, params: dict | None = None) -> dict:
         return await self._request("GET", path, params=params)
@@ -205,8 +213,9 @@ class QuickBooksClient:
     async def company_info(self) -> dict:
         body = await self._get(f"companyinfo/{self.realm_id}")
         info = body.get("CompanyInfo")
-        if not isinstance(info, dict) or str(info.get("Id")) != self.realm_id:
-            raise IntegrationError("QuickBooks returned the wrong company.")
+        # CompanyInfo.Id identifies the settings object (often "1"), not the realm.
+        if not isinstance(info, dict) or not info.get("Id"):
+            raise IntegrationError("QuickBooks returned invalid company information.")
         return info
 
     async def record(self, entity: str, record_id: str) -> dict:
