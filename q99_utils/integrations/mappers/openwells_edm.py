@@ -344,6 +344,37 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
         """
         return await self._driver.query(sql=self._compile(sql), params=(well_id,))
 
+    async def fetch_report_day_phases(self, well_id: str) -> list[dict]:
+        """The phases booked on the daily report of each casing run's and cement job's own report date, in the same
+        event: one row per record and phase, ``record`` being ``casing`` (``id`` its assembly) or ``cement`` (``id``
+        its job). Neither report carries a phase of its own; this is the record that ties it to one."""
+        day_phases = """
+            INNER JOIN DM_REPORT_JOURNAL crj
+                ON crj.report_journal_id = r.report_journal_id
+            INNER JOIN DM_REPORT_JOURNAL rj
+                ON rj.well_id = r.well_id
+                AND rj.event_id = crj.event_id
+                AND rj.date_report = crj.date_report
+            INNER JOIN DM_DAILY d
+                ON d.report_journal_id = rj.report_journal_id
+            INNER JOIN DM_ACTIVITY act
+                ON act.well_id = d.well_id
+                AND act.daily_id = d.daily_id
+            WHERE
+                r.well_id = ?
+                AND act.activity_phase IS NOT NULL
+        """
+        sql = f"""
+            SELECT DISTINCT 'casing' AS record, r.assembly_id AS id, act.activity_phase
+            FROM DM_CASING r
+            {day_phases}
+            UNION
+            SELECT DISTINCT 'cement' AS record, r.cement_job_id AS id, act.activity_phase
+            FROM CD_CEMENT_JOB r
+            {day_phases}
+        """
+        return await self._driver.query(sql=self._compile(sql), params=(well_id, well_id))
+
     async def fetch_logs(self, well_id: str) -> list[dict]:
         """Wireline logging jobs: type, reason, contractor and engineer, start and end, hours logging, length
         logged (ft) and the hours lost waiting for the unit, to electronics or for other reasons."""
