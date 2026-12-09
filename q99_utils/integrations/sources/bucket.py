@@ -169,9 +169,12 @@ class BucketIntegration(SourceIntegrationInterface):
         cloud_storage = self._storage(
             cloud_provider, with_credentials=cloud_provider == self.cloud_provider
         )
+
+        def download() -> bytes:
+            return cloud_storage.download_bites_file(container=bucket_name, key=source_key).read()
+
         try:
-            downloaded_file = cloud_storage.download_bites_file(container=bucket_name, key=source_key)
-            return BytesIO(downloaded_file.read())
+            return BytesIO(await asyncio.to_thread(download))
         except Exception:
             logger.warning(
                 f"[BucketIntegration] Failed to fetch — provider={cloud_provider}, "
