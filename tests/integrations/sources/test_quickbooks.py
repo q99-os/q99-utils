@@ -29,7 +29,7 @@ from q99_utils.models import OnboardingData
 
 def client(http, persist):
     return QuickBooksClient(
-        http, realm_id="123", environment="sandbox", client_id="app", client_secret="secret",
+        http, realm_id="123", client_id="app", client_secret="secret",
         access_token="old", refresh_token="old-refresh", persist_tokens=persist,
     )
 
@@ -66,6 +66,7 @@ async def test_query_pages_are_bounded_and_use_the_selected_company():
     queries = []
 
     def respond(request):
+        assert request.url.host == "quickbooks.api.intuit.com"
         assert request.url.path == "/v3/company/123/query"
         query = request.url.params["query"]
         queries.append(query)
@@ -131,7 +132,7 @@ async def test_stored_session_wires_the_user_manager_refresh():
     sdk = AsyncMock()
     sdk.get_credential.return_value = {
         "source": "quickbooks", "integration_type": "file_system", "realm_id": "123",
-        "quickbooks_environment": "sandbox", "client_id": "app", "client_secret": "secret",
+        "client_id": "app", "client_secret": "secret",
         "api_key": "old", "refresh_token": "old-refresh",
     }
     sdk.refresh_quickbooks_tokens.return_value = {"access_token": "new", "refresh_token": "new-refresh"}
@@ -151,7 +152,7 @@ async def test_reactivation_persists_rotated_tokens_before_enabling_connection(m
     integration.credential_id = "credential-1"
     data = OnboardingData(
         source=SourceEnum.quickbooks, integration_type="file_system", realm_id="123",
-        quickbooks_environment="sandbox", client_id="app", client_secret="secret",
+        client_id="app", client_secret="secret",
         api_key="old", refresh_token="old-refresh",
     )
 

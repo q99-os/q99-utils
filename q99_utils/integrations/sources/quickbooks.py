@@ -33,10 +33,7 @@ from q99_utils.models import OnboardingData, PermissionTokens
 TOKEN_URL = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
 AUTHORIZE_URL = "https://appcenter.intuit.com/connect/oauth2"
 ACCOUNTING_SCOPE = "com.intuit.quickbooks.accounting"
-API_HOSTS = {
-    "sandbox": "https://sandbox-quickbooks.api.intuit.com",
-    "production": "https://quickbooks.api.intuit.com",
-}
+API_BASE_URL = "https://quickbooks.api.intuit.com"
 ENTITIES = frozenset({"Customer", "Invoice", "Vendor", "Bill", "Purchase", "Account", "Item"})
 REPORTS = frozenset({"ProfitAndLoss", "BalanceSheet", "CashFlow"})
 PAGE_SIZE = 1000
@@ -134,7 +131,6 @@ class QuickBooksClient:
         http: httpx.AsyncClient,
         *,
         realm_id: str,
-        environment: str,
         client_id: str,
         client_secret: str,
         access_token: str,
@@ -144,11 +140,9 @@ class QuickBooksClient:
     ) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", realm_id):
             raise ValueError("Invalid QuickBooks company ID.")
-        if environment not in API_HOSTS:
-            raise ValueError("Invalid QuickBooks environment.")
         self.http = http
         self.realm_id = realm_id
-        self.base_url = f"{API_HOSTS[environment]}/v3/company/{realm_id}"
+        self.base_url = f"{API_BASE_URL}/v3/company/{realm_id}"
         self.client_id = client_id
         self.client_secret = client_secret
         self.access_token = access_token
@@ -354,8 +348,7 @@ class QuickBooksIntegration(SourceIntegrationInterface):
     async def session(self, data: OnboardingData | None = None) -> AsyncIterator[QuickBooksClient]:
         stored = data is None
         credentials = data or await self.get_credentials()
-        if not all((credentials.realm_id, credentials.quickbooks_environment,
-                    credentials.client_id, credentials.client_secret,
+        if not all((credentials.realm_id, credentials.client_id, credentials.client_secret,
                     credentials.api_key, credentials.refresh_token)):
             raise CredentialValidationError("QuickBooks connection is incomplete.", source="quickbooks")
 
@@ -383,7 +376,6 @@ class QuickBooksIntegration(SourceIntegrationInterface):
             yield QuickBooksClient(
                 http,
                 realm_id=credentials.realm_id,
-                environment=credentials.quickbooks_environment,
                 client_id=credentials.client_id,
                 client_secret=credentials.client_secret,
                 access_token=credentials.api_key,

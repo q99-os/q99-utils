@@ -21,7 +21,6 @@ class OnboardingData(BaseModel):
     site_id: str | None = Field(default=None)
     refresh_token: str | None = Field(default=None)
     realm_id: str | None = Field(default=None)
-    quickbooks_environment: str | None = Field(default=None)
     token_expiry: str | None = Field(default=None)
     workspace: str | None = Field(default=None)
     url: str | None = Field(default=None)
