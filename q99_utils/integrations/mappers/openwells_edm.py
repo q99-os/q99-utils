@@ -182,8 +182,9 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
 
         One header per phase — each is a full path, so pooling them interleaves
         into a sawtooth. The current one wins: stations carrying ``offset_north``
-        first, then most recently updated. Ordered by the survey's own
-        ``sequence_no``, so a sidetrack keeps its running order.
+        first, then most recently updated, then the deepest path, then the id, so
+        two headers saved together always resolve the same way. Ordered by the
+        survey's own ``sequence_no``, so a sidetrack keeps its running order.
 
         A well whose ACTUAL definitive was never compiled still has its measured
         runs: its drilled pass is stitched from them (:func:`stitch_measured_runs`).
@@ -202,7 +203,16 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
                                 WHERE o.def_survey_header_id = h.def_survey_header_id
                                   AND o.offset_north IS NOT NULL
                             ) THEN 0 ELSE 1 END,
-                            h.update_date DESC
+                            h.update_date DESC,
+                            CASE WHEN (
+                                SELECT MAX(d.md) FROM CD_DEFINITIVE_SURVEY_STATION d
+                                WHERE d.def_survey_header_id = h.def_survey_header_id
+                            ) IS NULL THEN 1 ELSE 0 END,
+                            (
+                                SELECT MAX(d.md) FROM CD_DEFINITIVE_SURVEY_STATION d
+                                WHERE d.def_survey_header_id = h.def_survey_header_id
+                            ) DESC,
+                            h.def_survey_header_id
                     ) AS rn
                 FROM CD_DEFINITIVE_SURVEY_HEADER h
                 WHERE
