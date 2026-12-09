@@ -1,7 +1,7 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
@@ -388,6 +388,28 @@ async def test_customer_sparse_update_uses_latest_sync_token():
         result = await client(http, lambda *_: None).update_customer("5", display_name="New name")
     assert result["SyncToken"] == "10"
     assert json.loads(requests[1].content) == {"Id": "5", "SyncToken": "9", "sparse": True, "DisplayName": "New name"}
+
+
+@pytest.mark.asyncio
+async def test_invoice_sparse_update_uses_latest_sync_token_and_validates_before_read():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"Invoice": {"Id": "12", "SyncToken": "3"}})
+        return httpx.Response(200, json={"Invoice": {"Id": "12", "SyncToken": "4"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        qb = client(http, lambda *_: None)
+        with pytest.raises(ValueError, match="too long"):
+            await qb.update_invoice("12", private_note="x" * 4001)
+        assert requests == []
+        result = await qb.update_invoice("12", due_date=date(2027, 1, 15))
+    assert result["SyncToken"] == "4"
+    assert json.loads(requests[1].content) == {
+        "Id": "12", "SyncToken": "3", "sparse": True, "DueDate": "2027-01-15",
+    }
 
 
 def test_index_document_keeps_business_text_without_intuit_metadata():

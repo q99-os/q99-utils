@@ -63,6 +63,14 @@ def _json_object(response: httpx.Response, message: str) -> dict:
     return body
 
 
+def _token_pair(response: httpx.Response) -> dict:
+    tokens = _json_object(response, "QuickBooks returned an invalid token response.")
+    if not all(isinstance(tokens.get(key), str) and tokens[key]
+               for key in ("access_token", "refresh_token")):
+        raise IntegrationError("QuickBooks returned an incomplete token pair.")
+    return tokens
+
+
 def _error_field(response: httpx.Response, field: str) -> str | None:
     try:
         body = response.json()
@@ -116,13 +124,7 @@ async def exchange_code(
         raise CredentialValidationError("QuickBooks did not accept this authorization.", source="quickbooks")
     if response.status_code >= 400:
         raise IntegrationError(f"QuickBooks authorization failed ({response.status_code}).")
-    tokens = _json_object(response, "QuickBooks returned an invalid token response.")
-    if not all(
-        isinstance(tokens.get(name), str) and tokens[name]
-        for name in ("access_token", "refresh_token")
-    ):
-        raise IntegrationError("QuickBooks returned an incomplete token pair.")
-    return tokens
+    return _token_pair(response)
 
 
 class QuickBooksClient:
@@ -171,11 +173,8 @@ class QuickBooksClient:
                 raise CredentialExpired("Reconnect QuickBooks to continue.", source="quickbooks")
             if response.status_code >= 400:
                 raise IntegrationError(f"QuickBooks token refresh failed ({response.status_code}).")
-            tokens = _json_object(response, "QuickBooks returned an invalid token response.")
-            access = tokens.get("access_token")
-            refresh = tokens.get("refresh_token")
-            if not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh:
-                raise IntegrationError("QuickBooks returned an incomplete token pair.")
+            tokens = _token_pair(response)
+            access, refresh = tokens["access_token"], tokens["refresh_token"]
             # Intuit rotates refresh tokens. Persist both before another request uses them.
             await self.persist_tokens(access, refresh)
             self.access_token, self.refresh_token = access, refresh
@@ -268,31 +267,35 @@ class QuickBooksClient:
             "changedSince": since.astimezone(UTC).isoformat(),
         })
 
-    async def create_customer(self, display_name: str, email: str | None = None) -> dict:
-        if not isinstance(display_name, str) or not 1 <= len(display_name.strip()) <= 500:
-            raise ValueError("Customer display name is required (max 500 characters).")
-        payload: dict = {"DisplayName": display_name.strip()}
+    @staticmethod
+    def _customer_fields(display_name: str | None, email: str | None) -> dict:
+        fields: dict = {}
+        if display_name is not None:
+            if not isinstance(display_name, str) or not 1 <= len(display_name.strip()) <= 500:
+                raise ValueError("Customer display name is required (max 500 characters).")
+            fields["DisplayName"] = display_name.strip()
         if email is not None:
             if not isinstance(email, str) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
                 raise ValueError("Invalid customer email.")
-            payload["PrimaryEmailAddr"] = {"Address": email}
-        return (await self._post("customer", payload))["Customer"]
+            fields["PrimaryEmailAddr"] = {"Address": email}
+        return fields
+
+    async def _sparse_update(self, entity: str, record_id: str, fields: dict) -> dict:
+        current = await self.record(entity, record_id)
+        payload = {"Id": record_id, "SyncToken": current["SyncToken"], "sparse": True, **fields}
+        return (await self._post(entity.lower(), payload))[entity]
+
+    async def create_customer(self, display_name: str, email: str | None = None) -> dict:
+        fields = self._customer_fields(display_name, email)
+        if "DisplayName" not in fields:
+            raise ValueError("Customer display name is required (max 500 characters).")
+        return (await self._post("customer", fields))["Customer"]
 
     async def update_customer(self, record_id: str, *, display_name: str | None = None,
                               email: str | None = None) -> dict:
         if display_name is None and email is None:
             raise ValueError("Provide a customer field to update.")
-        current = await self.record("Customer", record_id)
-        payload: dict = {"Id": record_id, "SyncToken": current["SyncToken"], "sparse": True}
-        if display_name is not None:
-            if not 1 <= len(display_name.strip()) <= 500:
-                raise ValueError("Customer display name is required (max 500 characters).")
-            payload["DisplayName"] = display_name.strip()
-        if email is not None:
-            if not isinstance(email, str) or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
-                raise ValueError("Invalid customer email.")
-            payload["PrimaryEmailAddr"] = {"Address": email}
-        return (await self._post("customer", payload))["Customer"]
+        return await self._sparse_update("Customer", record_id, self._customer_fields(display_name, email))
 
     async def create_invoice(self, customer_id: str, lines: list[dict],
                              currency_id: str | None = None) -> dict:
@@ -327,17 +330,16 @@ class QuickBooksClient:
                              private_note: str | None = None) -> dict:
         if due_date is None and private_note is None:
             raise ValueError("Provide an invoice field to update.")
-        current = await self.record("Invoice", record_id)
-        payload: dict = {"Id": record_id, "SyncToken": current["SyncToken"], "sparse": True}
+        fields: dict = {}
         if due_date is not None:
             if type(due_date) is not date:
                 raise ValueError("Invalid invoice due date.")
-            payload["DueDate"] = due_date.isoformat()
+            fields["DueDate"] = due_date.isoformat()
         if private_note is not None:
             if not isinstance(private_note, str) or len(private_note) > 4000:
                 raise ValueError("Invoice note is too long.")
-            payload["PrivateNote"] = private_note
-        return (await self._post("invoice", payload))["Invoice"]
+            fields["PrivateNote"] = private_note
+        return await self._sparse_update("Invoice", record_id, fields)
 
 
 @register(SourceEnum.quickbooks)
