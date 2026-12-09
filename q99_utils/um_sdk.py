@@ -4,7 +4,7 @@ from fastapi import HTTPException, status
 from typing import List, Literal, Optional
 import httpx
 
-from q99_utils.environment import USER_MANAGER_URL
+from q99_utils.environment import SHARED_SSL_CONTEXT, USER_MANAGER_URL
 from q99_utils.models import (
     OnboardingData, UMMessage, UMTrace, UMTraceGroup, UMExport, UMCrontab, UMTaskSchedule,
     UMReport, UMReportSection,
@@ -18,7 +18,7 @@ class UserManagerSDK:
         self.api_key = api_key
         self.agent: str | None = None
         self.engine_key: str | None = None
-        self._client = httpx.AsyncClient(timeout=30.0)
+        self._client = httpx.AsyncClient(timeout=30.0, verify=SHARED_SSL_CONTEXT)
 
     def as_agent(self, agent: str, engine_key: str | None = None) -> "UserManagerSDK":
         """The same caller's client, writing as Quantos for `agent` (a key like `report.writer`). A person's
