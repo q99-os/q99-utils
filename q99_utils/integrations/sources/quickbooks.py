@@ -13,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
 
 import httpx
+from fastapi import HTTPException
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.change_detection import classify_change, removals
@@ -139,6 +140,7 @@ class QuickBooksClient:
         access_token: str,
         refresh_token: str,
         persist_tokens: Callable[[str, str], Awaitable[None]],
+        refresh_tokens: Callable[[str], Awaitable[dict]] | None = None,
     ) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", realm_id):
             raise ValueError("Invalid QuickBooks company ID.")
@@ -152,11 +154,17 @@ class QuickBooksClient:
         self.access_token = access_token
         self.refresh_token = refresh_token
         self.persist_tokens = persist_tokens
+        self.refresh_tokens = refresh_tokens
         self._refresh_lock = asyncio.Lock()
 
     async def _refresh(self, rejected_token: str) -> None:
         async with self._refresh_lock:
             if self.access_token != rejected_token:
+                return
+            if self.refresh_tokens is not None:
+                tokens = await self.refresh_tokens(rejected_token)
+                self.access_token = tokens["access_token"]
+                self.refresh_token = tokens["refresh_token"]
                 return
             response = await self.http.post(
                 TOKEN_URL,
@@ -344,6 +352,7 @@ class QuickBooksIntegration(SourceIntegrationInterface):
 
     @asynccontextmanager
     async def session(self, data: OnboardingData | None = None) -> AsyncIterator[QuickBooksClient]:
+        stored = data is None
         credentials = data or await self.get_credentials()
         if not all((credentials.realm_id, credentials.quickbooks_environment,
                     credentials.client_id, credentials.client_secret,
@@ -356,6 +365,20 @@ class QuickBooksIntegration(SourceIntegrationInterface):
             if self.credential_id:
                 await self.persist_tokens(credentials)
 
+        async def refresh(rejected: str) -> dict:
+            try:
+                tokens = await self.um_sdk.refresh_quickbooks_tokens(self.credential_id, rejected)
+            except HTTPException as exc:
+                error = exc.detail.get("error") if isinstance(exc.detail, dict) else None
+                if error == "invalid_client":
+                    raise AppCredentialExpired("QuickBooks rejected the connected app.", source="quickbooks") from exc
+                if error in {"invalid_grant", "connection_inactive", "connection_incomplete"}:
+                    raise CredentialExpired("Reconnect QuickBooks to continue.", source="quickbooks") from exc
+                raise IntegrationError("QuickBooks token refresh is temporarily unavailable.") from exc
+            credentials.api_key = tokens["access_token"]
+            credentials.refresh_token = tokens["refresh_token"]
+            return tokens
+
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as http:
             yield QuickBooksClient(
                 http,
@@ -366,6 +389,7 @@ class QuickBooksIntegration(SourceIntegrationInterface):
                 access_token=credentials.api_key,
                 refresh_token=credentials.refresh_token,
                 persist_tokens=persist,
+                refresh_tokens=refresh if stored and self.credential_id else None,
             )
 
     async def test_connection(self, data: OnboardingData | None = None) -> None:
@@ -462,7 +486,7 @@ class QuickBooksIntegration(SourceIntegrationInterface):
                      or started - since >= timedelta(days=29)
                      or sorted(roots) != cursors.get("quickbooks_roots"))
         changes: list[DiscoveredFile] = []
-        async with self.session(credentials) as client:
+        async with self.session() as client:
             for entity in sorted(roots):
                 known_entity = {ref for ref in known if ref.startswith(f"{entity}/")}
                 entity_full_scan = full_scan or not known_entity

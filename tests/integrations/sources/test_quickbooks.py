@@ -24,6 +24,7 @@ from q99_utils.integrations.sources.quickbooks import (
     authorization_url,
     exchange_code,
 )
+from q99_utils.models import OnboardingData
 
 
 def client(http, persist):
@@ -105,6 +106,74 @@ async def test_refresh_persists_rotated_pair_before_retry():
         await asyncio.gather(qb.company_info(), qb.company_info())
         assert qb.refresh_token == "new-refresh"
     assert refreshes == 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_refresh_uses_the_central_rotation_instead_of_intuit():
+    exchanged = AsyncMock(return_value={"access_token": "new", "refresh_token": "new-refresh"})
+
+    def respond(request):
+        assert not request.url.path.endswith("/tokens/bearer")
+        if request.headers["Authorization"] == "Bearer old":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"CompanyInfo": {"Id": "1"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        qb = client(http, AsyncMock())
+        qb.refresh_tokens = exchanged
+        await asyncio.gather(qb.company_info(), qb.company_info())
+    exchanged.assert_awaited_once_with("old")
+    assert qb.refresh_token == "new-refresh"
+
+
+@pytest.mark.asyncio
+async def test_stored_session_wires_the_user_manager_refresh():
+    sdk = AsyncMock()
+    sdk.get_credential.return_value = {
+        "source": "quickbooks", "integration_type": "file_system", "realm_id": "123",
+        "quickbooks_environment": "sandbox", "client_id": "app", "client_secret": "secret",
+        "api_key": "old", "refresh_token": "old-refresh",
+    }
+    sdk.refresh_quickbooks_tokens.return_value = {"access_token": "new", "refresh_token": "new-refresh"}
+    integration = QuickBooksIntegration(SourceEnum.quickbooks, sdk)
+    integration.credential_id = "credential-1"
+    async with integration.session() as client:
+        await client._refresh("old")
+        assert client.access_token == "new"
+    sdk.refresh_quickbooks_tokens.assert_awaited_once_with("credential-1", "old")
+    sdk.update_credentials.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reactivation_persists_rotated_tokens_before_enabling_connection(monkeypatch):
+    sdk = AsyncMock()
+    integration = QuickBooksIntegration(SourceEnum.quickbooks, sdk)
+    integration.credential_id = "credential-1"
+    data = OnboardingData(
+        source=SourceEnum.quickbooks, integration_type="file_system", realm_id="123",
+        quickbooks_environment="sandbox", client_id="app", client_secret="secret",
+        api_key="old", refresh_token="old-refresh",
+    )
+
+    def respond(request):
+        if request.url.path.endswith("/tokens/bearer"):
+            assert b"refresh_token=old-refresh" in request.content
+            return httpx.Response(200, json={"access_token": "new", "refresh_token": "new-refresh"})
+        if request.headers["Authorization"] == "Bearer old":
+            return httpx.Response(401)
+        assert request.headers["Authorization"] == "Bearer new"
+        return httpx.Response(200, json={"CompanyInfo": {"Id": "1"}})
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    await integration.test_connection(data)
+
+    saved = sdk.update_credentials.await_args.kwargs["data"]
+    assert sdk.update_credentials.await_args.kwargs["credential_id"] == "credential-1"
+    assert (saved.api_key, saved.refresh_token) == ("new", "new-refresh")
 
 
 @pytest.mark.asyncio
