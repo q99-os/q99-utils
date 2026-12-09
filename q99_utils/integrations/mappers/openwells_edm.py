@@ -600,7 +600,7 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
             FROM CD_ASSEMBLY_COMP cac
             JOIN CD_ASSEMBLY ca ON ca.assembly_id = cac.assembly_id
             WHERE ca.assembly_id IN (SELECT assembly_id FROM DM_BHA_RUN WHERE well_id = ?)
-            ORDER BY ca.assembly_name, cac.sequence_no
+            ORDER BY ca.assembly_name, ca.assembly_id, cac.sequence_no, cac.assembly_comp_id
         """
         return await self._driver.query(sql=self._compile(sql), params=(well_id,))
 
