@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from q99_utils.quantum.types import JobRef, JobResult, JobStatus
+from q99_utils.quantum.types import DeviceInfo, JobRef, JobResult, JobStatus
 
 
 @runtime_checkable
@@ -14,6 +14,14 @@ class QPUProvider(Protocol):
     A job can wait hours in a vendor's queue, so submitting and collecting are
     separate calls: keep the ``JobRef`` and ask again later.
     """
+
+    async def list_devices(self) -> list[DeviceInfo]:
+        """Every device this provider knows, runnable or description-only."""
+        ...
+
+    async def get_device(self, device_id: str) -> DeviceInfo:
+        """One device; an unknown id raises ``ResourceNotFound``."""
+        ...
 
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
         """Send an OpenQASM 3 program; returns at once, before it runs."""
