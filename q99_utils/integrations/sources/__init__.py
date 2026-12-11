@@ -20,7 +20,6 @@ from q99_utils.integrations.sources.openwells import OpenWellsIntegration
 from q99_utils.integrations.sources.outlook import OutlookIntegration
 from q99_utils.integrations.sources.outlook_mailbox import OutlookMailboxIntegration
 from q99_utils.integrations.sources.postgres import PostgresIntegration
-from q99_utils.integrations.sources.qdmi import QDMIIntegration
 from q99_utils.integrations.sources.sharepoint import SharepointIntegration
 from q99_utils.integrations.sources.slack import SlackIntegration
 from q99_utils.integrations.sources.teams import TeamsIntegration
@@ -35,6 +34,16 @@ except ImportError as exc:  # pragma: no cover - depends on install extras
     GoogleDriveIntegration = None
     get_logger(__name__).warning(
         "Google Drive integration unavailable: install q99-utils[google]."
+    )
+
+try:
+    from q99_utils.integrations.sources.qdmi import QDMIIntegration
+except ImportError as exc:  # pragma: no cover - depends on install extras
+    if (exc.name or "").split(".")[0] != "mqt":
+        raise
+    QDMIIntegration = None
+    get_logger(__name__).warning(
+        "QDMI integration unavailable: install q99-utils[quantum]."
     )
 
 __all__ = [
@@ -64,6 +73,8 @@ __all__ = [
     "WellprodIntegration",
 ]
 
+# Bound to None they would fail at call time; absent, the import fails where written.
 if GoogleDriveIntegration is None:
-    # Bound to None it would fail at call time; absent, the import fails where written.
     __all__.remove("GoogleDriveIntegration")
+if QDMIIntegration is None:
+    __all__.remove("QDMIIntegration")
