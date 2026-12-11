@@ -1,6 +1,8 @@
 """QDMI: quantum computers and simulators reached through MQT Core's QDMI driver."""
 
 import asyncio
+import subprocess
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -36,6 +38,20 @@ async def wait_until_done(integration, job, timeout_s=30.0):
 
 def test_qdmi_is_a_registered_integration():
     assert get_integration_class(SourceEnum.qdmi) is QDMIIntegration
+
+
+def test_the_integrations_import_without_the_quantum_extra():
+    # A fresh interpreter: the registry is process-wide state.
+    without_mqt = (
+        "import logging, sys; logging.basicConfig(); sys.modules['mqt'] = None\n"
+        "from q99_utils.enums import SourceEnum\n"
+        "from q99_utils.integrations import get_integration_class\n"
+        "assert get_integration_class(SourceEnum.qdmi) is None\n"
+    )
+    run = subprocess.run([sys.executable, "-c", without_mqt], capture_output=True, text=True)
+
+    assert run.returncode == 0, run.stderr
+    assert "install q99-utils[quantum]" in run.stderr
 
 
 def test_qdmi_is_a_quantum_computer_integration(integration):
