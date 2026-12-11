@@ -35,8 +35,6 @@ class JobResult(BaseModel):
     """
 
     counts: dict[str, int]
-    shots: int
-    status: JobStatus
 
 
 @runtime_checkable
