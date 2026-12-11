@@ -10,7 +10,10 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from q99_utils.integrations.sources.slack import SLACK_AUTH_TEST_URL, SlackIntegration
+from q99_utils.integrations.sources.slack import (
+    SLACK_AUTH_TEST_URL, SLACK_USER_TOKEN_URL, SlackIntegration, SlackOAuthError,
+    request_slack_user_token,
+)
 from q99_utils.enums import SourceEnum
 from q99_utils.models import OnboardingData
 
@@ -83,3 +86,40 @@ async def test_timeout_is_reported_as_false(monkeypatch, integration, credential
 async def test_non_json_body_is_reported_as_false(monkeypatch, integration, credentials):
     _patch_transport(monkeypatch, response=_response(200, text="<html>maintenance</html>"))
     assert await integration.api_status(credentials) is False
+
+
+async def test_user_oauth_uses_basic_auth_and_checks_slack_ok(monkeypatch):
+    observed = {}
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, **kwargs):
+            observed.update(url=url, **kwargs)
+            return httpx.Response(
+                200, json={"ok": True, "access_token": "xoxp-test"},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    result = await request_slack_user_token(
+        client_id="id", client_secret="secret", code="single-use-code", redirect_uri="https://example.test/callback"
+    )
+    assert result["access_token"] == "xoxp-test"
+    assert observed["url"] == SLACK_USER_TOKEN_URL
+    assert observed["auth"] == ("id", "secret")
+    assert observed["data"]["code"] == "single-use-code"
+    assert "client_secret" not in observed["data"]
+
+
+async def test_user_oauth_rejects_slack_error_body(monkeypatch):
+    _patch_transport(monkeypatch, response=_response(200, json={"ok": False, "error": "invalid_refresh_token"}))
+    with pytest.raises(SlackOAuthError, match="invalid_refresh_token"):
+        await request_slack_user_token(client_id="id", client_secret="secret", refresh_token="old")
