@@ -17,6 +17,7 @@ q99_utils/integrations/
 │   ├── context.py              IntegrationContext + IntegrationConfig
 │   ├── registry.py             @register, register_alias, create_integration
 │   ├── exceptions.py           IntegrationError, CredentialValidationError
+│   ├── qpu.py                  QPUInterface, JobRef, JobResult — the quantum computer contract
 │   └── change_detection.py     classify_change — what changed about an indexed file
 ├── discovery.py                DiscoveredFile, ResourceNode, ChangeKind
 ├── ports/                      what the host must provide
@@ -27,7 +28,7 @@ q99_utils/integrations/
 │   ├── slack.py                greenapi.py   azure_ad.py     databricks.py
 │   ├── postgres.py             mssql.py      bigquery.py     openwells.py
 │   ├── local_files.py          bucket.py     sharepoint.py   google_drive.py
-│   └── alamo.py                google_sso.py
+│   └── alamo.py                google_sso.py qdmi.py
 └── mappers/                    query layers over a source's own schema
     ├── openwells_base.py       OpenWellsAgentMapper (the contract)
     └── openwells_edm.py        OpenWellsEDMMapper (the EDM SQL)
@@ -48,6 +49,7 @@ security layer builds user-side tokens with the same class.
 |---|---|
 | `google` | the Google Drive integration |
 | `openwells` | OpenWells on any backend other than MSSQL (SQL is transpiled at query time) |
+| `quantum` | the QDMI integration (MQT Core: quantum computers and the bundled DDSIM simulator) |
 
 `sources/` and `mappers/` are different things. A source integration is
 registered and built through `create_integration`; a mapper is not — it takes
