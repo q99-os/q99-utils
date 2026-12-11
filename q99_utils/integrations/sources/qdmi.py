@@ -12,7 +12,6 @@ from typing import Any
 from mqt.core import qdmi
 
 from q99_utils.enums import SourceEnum
-from q99_utils.integrations.core.exceptions import IntegrationError
 from q99_utils.integrations.core.qpu import JobRef, JobResult, JobStatus
 from q99_utils.integrations.core.registry import register
 from q99_utils.integrations.core.source import SourceIntegrationInterface
@@ -37,12 +36,9 @@ class QDMIIntegration(SourceIntegrationInterface):
         return JobStatus(status.name)
 
     async def get_result(self, job: JobRef) -> JobResult:
-        """The measurements of a DONE job; any other state raises."""
-        status = await self.get_status(job)
-        if status is not JobStatus.DONE:
-            raise IntegrationError(f"Job {job.vendor_job_id} has no result: it is {status}.")
+        """The measurements of a DONE job."""
         counts = await asyncio.to_thread(self._job(job).get_counts)
-        return JobResult(counts=dict(counts), shots=job.shots, status=status)
+        return JobResult(counts=dict(counts))
 
     def _job(self, job: JobRef) -> Any:
         return self._jobs[job.vendor_job_id]
