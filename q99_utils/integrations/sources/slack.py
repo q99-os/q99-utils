@@ -13,7 +13,10 @@ SLACK_API_BASE_URL = "https://slack.com/api"
 SLACK_AUTH_TEST_URL = f"{SLACK_API_BASE_URL}/auth.test"
 SLACK_USER_AUTHORIZE_URL = "https://slack.com/oauth/v2_user/authorize"
 SLACK_USER_TOKEN_URL = f"{SLACK_API_BASE_URL}/oauth.v2.user.access"
+SLACK_BOT_AUTHORIZE_URL = "https://slack.com/oauth/v2/authorize"
+SLACK_BOT_TOKEN_URL = f"{SLACK_API_BASE_URL}/oauth.v2.access"
 SLACK_MCP_URL = "https://mcp.slack.com/mcp"
+SLACK_BOT_SCOPES = ("chat:write", "im:write")
 SLACK_USER_SCOPES = (
     "search:read.public", "search:read.private", "search:read.mpim", "search:read.im",
     "search:read.files", "search:read.users", "files:read",
@@ -36,6 +39,27 @@ async def request_slack_user_token(
     refresh_token: str | None = None, redirect_uri: str | None = None,
 ) -> dict:
     """Exchange a user consent code or rotate a user token through Slack OAuth."""
+    return await _request_slack_token(
+        SLACK_USER_TOKEN_URL, client_id=client_id, client_secret=client_secret,
+        code=code, refresh_token=refresh_token, redirect_uri=redirect_uri,
+    )
+
+
+async def request_slack_bot_token(
+    *, client_id: str, client_secret: str, code: str | None = None,
+    refresh_token: str | None = None, redirect_uri: str | None = None,
+) -> dict:
+    """Install or rotate the company's Slack bot, independent of personal grants."""
+    return await _request_slack_token(
+        SLACK_BOT_TOKEN_URL, client_id=client_id, client_secret=client_secret,
+        code=code, refresh_token=refresh_token, redirect_uri=redirect_uri,
+    )
+
+
+async def _request_slack_token(
+    token_url: str, *, client_id: str, client_secret: str, code: str | None,
+    refresh_token: str | None, redirect_uri: str | None,
+) -> dict:
     if (code is None) == (refresh_token is None):
         raise ValueError("Provide exactly one of code or refresh_token")
     form = {
@@ -46,7 +70,7 @@ async def request_slack_user_token(
         form["redirect_uri"] = redirect_uri
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.post(
-            SLACK_USER_TOKEN_URL, data=form, auth=(client_id, client_secret)
+            token_url, data=form, auth=(client_id, client_secret)
         )
     response.raise_for_status()
     payload = response.json()
@@ -54,6 +78,8 @@ async def request_slack_user_token(
         raise SlackOAuthError(str(payload.get("error", "oauth_failed")) if isinstance(payload, dict) else "oauth_failed")
     if not payload.get("access_token"):
         raise SlackOAuthError("missing_access_token")
+    if token_url == SLACK_BOT_TOKEN_URL and payload.get("token_type") != "bot":
+        raise SlackOAuthError("missing_bot_token")
     return payload
 
 
@@ -97,10 +123,14 @@ __all__ = [
     "SLACK_AUTH_TEST_URL",
     "SLACK_USER_AUTHORIZE_URL",
     "SLACK_USER_TOKEN_URL",
+    "SLACK_BOT_AUTHORIZE_URL",
+    "SLACK_BOT_TOKEN_URL",
+    "SLACK_BOT_SCOPES",
     "SLACK_MCP_URL",
     "SLACK_USER_SCOPES",
     "SlackOAuthError",
     "request_slack_user_token",
+    "request_slack_bot_token",
     "SlackIntegration",
     "SlackOAuthAppIntegration",
 ]

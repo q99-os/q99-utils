@@ -11,8 +11,8 @@ import httpx
 import pytest
 
 from q99_utils.integrations.sources.slack import (
-    SLACK_AUTH_TEST_URL, SLACK_USER_TOKEN_URL, SlackIntegration, SlackOAuthError,
-    request_slack_user_token,
+    SLACK_AUTH_TEST_URL, SLACK_BOT_TOKEN_URL, SLACK_USER_TOKEN_URL,
+    SlackIntegration, SlackOAuthError, request_slack_bot_token, request_slack_user_token,
 )
 from q99_utils.enums import SourceEnum
 from q99_utils.models import OnboardingData
@@ -123,3 +123,40 @@ async def test_user_oauth_rejects_slack_error_body(monkeypatch):
     _patch_transport(monkeypatch, response=_response(200, json={"ok": False, "error": "invalid_refresh_token"}))
     with pytest.raises(SlackOAuthError, match="invalid_refresh_token"):
         await request_slack_user_token(client_id="id", client_secret="secret", refresh_token="old")
+
+
+async def test_bot_oauth_requires_a_bot_token(monkeypatch):
+    observed = {}
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, **kwargs):
+            observed.update(url=url, **kwargs)
+            return httpx.Response(
+                200, json={"ok": True, "token_type": "bot", "access_token": "xoxb-test"},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    result = await request_slack_bot_token(client_id="id", client_secret="secret", code="once")
+    assert result["access_token"] == "xoxb-test"
+    assert observed["url"] == SLACK_BOT_TOKEN_URL
+    assert observed["data"]["code"] == "once"
+
+    with pytest.raises(SlackOAuthError, match="missing_bot_token"):
+        # A successful user grant must never become the shared bot identity.
+        class UserClient(Client):
+            async def post(self, url, **kwargs):
+                return httpx.Response(200, json={"ok": True, "token_type": "user", "access_token": "xoxp-test"},
+                                      request=httpx.Request("POST", url))
+
+        monkeypatch.setattr(httpx, "AsyncClient", UserClient)
+        await request_slack_bot_token(client_id="id", client_secret="secret", refresh_token="old")
