@@ -9,7 +9,7 @@ import pytest
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
-from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUInterface
+from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import get_integration_class
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
@@ -56,7 +56,7 @@ def test_the_integrations_import_without_the_quantum_extra():
 
 
 def test_qdmi_is_a_quantum_computer_integration(integration):
-    assert isinstance(integration, QPUInterface)
+    assert isinstance(integration, QPUIntegration)
 
 
 async def test_a_bell_circuit_runs_on_the_simulator(integration):

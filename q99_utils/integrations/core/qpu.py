@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from abc import abstractmethod
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
+
+from q99_utils.integrations.core.source import SourceIntegrationInterface
 
 
 class JobStatus(StrEnum):
@@ -37,19 +39,24 @@ class JobResult(BaseModel):
     counts: dict[str, int]
 
 
-@runtime_checkable
-class QPUInterface(Protocol):
+class QPUIntegration(SourceIntegrationInterface):
     """Runs programs on a vendor's quantum computers (or a simulator).
 
     A job can wait hours in a vendor's queue, so submitting and collecting are
     separate calls: keep the ``JobRef`` and ask again later.
     """
 
-    async def submit(self, device_id: str, program: str, shots: int) -> JobRef: ...
+    @abstractmethod
+    async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
+        """Send a program; returns at once, before it runs."""
 
-    async def get_status(self, job: JobRef) -> JobStatus: ...
+    @abstractmethod
+    async def get_status(self, job: JobRef) -> JobStatus:
+        """Where the job is now."""
 
-    async def get_result(self, job: JobRef) -> JobResult: ...
+    @abstractmethod
+    async def get_result(self, job: JobRef) -> JobResult:
+        """The measurements of a DONE job."""
 
 
-__all__ = ["JobRef", "JobResult", "JobStatus", "QPUInterface"]
+__all__ = ["JobRef", "JobResult", "JobStatus", "QPUIntegration"]
