@@ -13,13 +13,12 @@ from mqt.core import qdmi
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
-from q99_utils.integrations.core.qpu import JobRef, JobResult, JobStatus
+from q99_utils.integrations.core.qpu import JobRef, JobResult, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import register
-from q99_utils.integrations.core.source import SourceIntegrationInterface
 
 
 @register(SourceEnum.qdmi)
-class QDMIIntegration(SourceIntegrationInterface):
+class QDMIIntegration(QPUIntegration):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         # Live job handles, by vendor job id. They don't survive a restart.

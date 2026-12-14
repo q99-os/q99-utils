@@ -17,7 +17,7 @@ q99_utils/integrations/
 │   ├── context.py              IntegrationContext + IntegrationConfig
 │   ├── registry.py             @register, register_alias, create_integration
 │   ├── exceptions.py           IntegrationError, CredentialValidationError
-│   ├── qpu.py                  QPUInterface, JobRef, JobResult — the quantum computer contract
+│   ├── qpu.py                  QPUIntegration, JobRef, JobResult — the quantum computer contract
 │   └── change_detection.py     classify_change — what changed about an indexed file
 ├── discovery.py                DiscoveredFile, ResourceNode, ChangeKind
 ├── ports/                      what the host must provide
