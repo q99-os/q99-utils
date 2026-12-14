@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from q99_utils.enums import SourceEnum
-from q99_utils.integrations.core.qpu import JobStatus, QPUInterface
+from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
+from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUInterface
 from q99_utils.integrations.core.registry import get_integration_class
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
@@ -66,3 +67,25 @@ async def test_a_bell_circuit_runs_on_the_simulator(integration):
 
     assert set(result.counts) <= {"00", "11"}
     assert sum(result.counts.values()) == 1000
+
+
+async def test_a_job_without_shots_is_refused_before_it_reaches_the_device(integration, monkeypatch):
+    sent = []
+    monkeypatch.setattr("q99_utils.integrations.sources.qdmi._submit", lambda *args: sent.append(args))
+
+    with pytest.raises(ValueError):
+        await integration.submit(SIMULATOR, BELL, shots=0)
+
+    assert sent == []
+
+
+async def test_an_unknown_job_is_not_found(integration):
+    stranger = JobRef(device_id=SIMULATOR, vendor_job_id="never-submitted", shots=10)
+
+    with pytest.raises(ResourceNotFound):
+        await integration.get_status(stranger)
+
+
+async def test_an_unknown_device_is_an_integration_error(integration):
+    with pytest.raises(IntegrationError, match="no.such.device"):
+        await integration.submit("no.such.device", BELL, shots=10)
