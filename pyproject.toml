@@ -29,6 +29,10 @@ openwells = [
 quantum = [
     "mqt-core==4.2.1",
 ]
+# Apps connected through the deployment's app platform, reached over MCP.
+app_platform = [
+    "fastmcp>=4.1,<5",
+]
 
 [dependency-groups]
 dev = [
