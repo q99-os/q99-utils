@@ -104,6 +104,13 @@ class UserManagerSDK:
 
         return await self._request(method="PATCH", url=update_url, json=data.model_dump(exclude_none=True))
 
+    async def refresh_quickbooks_tokens(self, credential_id: str, rejected_access_token: str) -> dict:
+        return await self._request(
+            method="POST",
+            url=f"{USER_MANAGER_URL}/v1/credentials/{credential_id}/refresh-quickbooks/",
+            json={"rejected_access_token": rejected_access_token},
+        )
+
     async def update_root_folders(self, credential_id: str, root_folders: list):
         patch_url = f"{USER_MANAGER_URL}/v1/credentials/{credential_id}/"
         return await self._request(method="PATCH", url=patch_url, json={"root_folders": root_folders})
