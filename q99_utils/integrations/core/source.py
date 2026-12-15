@@ -78,7 +78,7 @@ class SourceIntegrationInterface:
         return credentials.model_copy(
             update={
                 field: app.get(field) or getattr(credentials, field, None)
-                for field in ("client_id", "client_secret", "tenant_id")
+                for field in ("client_id", "client_secret", "tenant_id", "api_base")
             }
         )
 

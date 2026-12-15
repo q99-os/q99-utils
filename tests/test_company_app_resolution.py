@@ -121,3 +121,22 @@ async def test_it_does_not_mutate_what_it_was_given():
     await _integration(_Provider(APP)).with_company_app(stored)
 
     assert stored.client_secret == "stored-secret"
+
+
+@pytest.mark.asyncio
+async def test_smartsheet_uses_company_region_for_its_oauth_app():
+    provider = _Provider({
+        "client_id": "app-client-id",
+        "client_secret": "app-secret",
+        "api_base": "https://api.smartsheet.eu/2.0",
+    })
+    stored = OnboardingData(
+        source=SourceEnum.smartsheet,
+        integration_type=IntegrationTypeEnum.file_system,
+        api_base="https://api.smartsheet.com/2.0",
+    )
+
+    resolved = await _integration(provider, source=SourceEnum.smartsheet).with_company_app(stored)
+
+    assert resolved.api_base == "https://api.smartsheet.eu/2.0"
+    assert provider.asked == ["smartsheet_archive"]

@@ -1,0 +1,265 @@
+import hashlib
+import httpx
+import pytest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from q99_utils.enums import IntegrationTypeEnum, SourceEnum
+from q99_utils.integrations.core import AppCredentialExpired, CredentialExpired
+from q99_utils.integrations.core import AccessDenied
+from q99_utils.integrations.sources import smartsheet
+from q99_utils.integrations.core.context import IntegrationContext
+from q99_utils.integrations.discovery import ChangeKind
+from q99_utils.models import PermissionTokens
+from q99_utils.models import OnboardingData
+
+
+def _credentials():
+    return OnboardingData(
+        source=SourceEnum.smartsheet_archive,
+        integration_type=IntegrationTypeEnum.file_system,
+        api_key="old-access",
+        refresh_token="old-refresh",
+        client_id="app-id",
+        client_secret="app-secret",
+        api_base="https://api.smartsheet.eu/2.0",
+    )
+
+
+def _transport(monkeypatch, handler):
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        smartsheet.httpx, "AsyncClient",
+        lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+
+def test_region_is_fixed_to_smartsheet_hosts():
+    assert smartsheet.region_urls("https://api.smartsheet.au/2.0")[2] == "https://mcp.smartsheet.au"
+    with pytest.raises(ValueError):
+        smartsheet.region_urls("https://internal.example/2.0")
+
+
+async def test_expired_token_rotates_pair_and_persists_before_retry(monkeypatch):
+    calls = []
+    saved = []
+
+    def answer(request):
+        calls.append(request)
+        if request.url.path == "/2.0/token":
+            assert request.method == "POST"
+            assert b"grant_type=refresh_token" in request.content
+            return httpx.Response(200, json={"access_token": "new-access", "refresh_token": "new-refresh"})
+        if request.headers["Authorization"] == "Bearer old-access":
+            return httpx.Response(401)
+        assert saved and saved[0].api_key == "new-access"
+        return httpx.Response(200, json={"id": 123})
+
+    _transport(monkeypatch, answer)
+
+    async def persist(data):
+        saved.append(data)
+
+    client = smartsheet.SmartsheetClient(_credentials(), on_refresh=persist)
+    assert await client.me() == {"id": 123}
+    assert client.credentials.refresh_token == "new-refresh"
+    assert [call.url.path for call in calls] == ["/2.0/users/me", "/2.0/token", "/2.0/users/me"]
+
+
+@pytest.mark.parametrize("provider_error,exception", [
+    ("invalid_grant", CredentialExpired),
+    ("invalid_client", AppCredentialExpired),
+])
+async def test_refresh_failure_identifies_who_can_repair_it(monkeypatch, provider_error, exception):
+    def answer(request):
+        if request.url.path == "/2.0/token":
+            return httpx.Response(400, json={"error": provider_error})
+        return httpx.Response(401)
+
+    _transport(monkeypatch, answer)
+    with pytest.raises(exception):
+        await smartsheet.SmartsheetClient(_credentials()).me()
+
+
+def _indexer(*, roots, indexed=None, versions=None):
+    um = AsyncMock()
+    store = SimpleNamespace(indexed_files=AsyncMock(return_value=indexed or {}))
+    integration = smartsheet.SmartsheetIntegration(
+        SourceEnum.smartsheet_archive, um_sdk=um, context=IntegrationContext(file_store=store)
+    )
+    integration.credential_id = "credential-1"
+
+    async def credentials():
+        integration.credentials = {"is_active": True}
+        return _credentials().model_copy(update={"root_folders": roots})
+
+    integration.get_credentials = credentials
+    integration.load_sync_cursors = AsyncMock(return_value={"sheet_versions": versions or {}})
+    return integration
+
+
+def _sheet(rows, *, name="Budget"):
+    return {
+        "name": name, "totalRowCount": len(rows),
+        "columns": [{"id": 7, "title": "Amount"}],
+        "rows": [{"id": row_id, "rowNumber": index, "cells": [{"columnId": 7, "value": row_id}]}
+                 for index, row_id in enumerate(rows, 1)],
+    }
+
+
+async def test_selected_sheet_is_indexed_in_pages_for_its_smartsheet_readers():
+    integration = _indexer(roots=["123"])
+    first = _sheet(range(1, 101))
+    first["totalRowCount"] = 101
+    second = _sheet([101])
+    client = SimpleNamespace(
+        get=AsyncMock(side_effect=[{"version": 3}, {"version": 3}]),
+        sheet_page=AsyncMock(side_effect=[first, second]),
+        sheet_permissions=AsyncMock(return_value=[PermissionTokens.email("reader@example.com")]),
+    )
+    integration.client = AsyncMock(return_value=client)
+
+    found, cursors = await integration.files_discovery()
+
+    assert [item.reference for item in found] == ["sheets/123/pages/1", "sheets/123/pages/2"]
+    assert all(item.change_kind == ChangeKind.ADDED for item in found)
+    assert all(item.permissions == [PermissionTokens.email("reader@example.com")] for item in found)
+    assert cursors == {"sheet_versions": {"123": 3}}
+    assert client.sheet_page.await_count == 2
+
+
+async def test_deselected_sheet_removes_its_indexed_pages():
+    stored = {"sheets/123/pages/1": SimpleNamespace(content_hash="old", permissions=[PermissionTokens.email("reader@example.com")])}
+    integration = _indexer(roots=[], indexed=stored, versions={"123": 3})
+    integration.client = AsyncMock()
+
+    found, cursors = await integration.files_discovery()
+
+    assert [(item.reference, item.change_kind) for item in found] == [
+        ("sheets/123/pages/1", ChangeKind.REMOVED)
+    ]
+    assert cursors == {"sheet_versions": {}}
+
+
+async def test_sheet_access_loss_removes_stale_index():
+    ref = "sheets/123/pages/1"
+    stored = {ref: SimpleNamespace(content_hash="old", permissions=[PermissionTokens.email("reader@example.com")])}
+    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
+    integration.client = AsyncMock(return_value=SimpleNamespace(
+        get=AsyncMock(side_effect=smartsheet.SheetUnavailable())
+    ))
+
+    found, cursors = await integration.files_discovery()
+
+    assert [(item.reference, item.change_kind) for item in found] == [(ref, ChangeKind.REMOVED)]
+    assert cursors == {"sheet_versions": {}}
+
+
+async def test_failed_page_is_reingested_when_sheet_version_is_unchanged():
+    ref = "sheets/123/pages/1"
+    sheet = _sheet([7419])
+    digest = hashlib.sha256(smartsheet._row_document(sheet).encode("utf-8")).hexdigest()
+    stored = {ref: SimpleNamespace(
+        content_hash=digest, permissions=[PermissionTokens.email("reader@example.com")], status="failed"
+    )}
+    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
+    client = SimpleNamespace(
+        get=AsyncMock(side_effect=[{"version": 3}, {"version": 3}]),
+        sheet_page=AsyncMock(return_value=sheet),
+        sheet_permissions=AsyncMock(return_value=[PermissionTokens.email("reader@example.com")]),
+    )
+    integration.client = AsyncMock(return_value=client)
+
+    found, _ = await integration.files_discovery()
+
+    assert [(item.reference, item.change_kind) for item in found] == [
+        (ref, ChangeKind.UPDATED)
+    ]
+    client.sheet_page.assert_awaited_once()
+
+
+async def test_unchanged_successful_sheet_skips_page_download():
+    ref = "sheets/123/pages/1"
+    stored = {ref: SimpleNamespace(
+        content_hash="old", permissions=[PermissionTokens.email("reader@example.com")], status="success"
+    )}
+    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
+    client = SimpleNamespace(
+        get=AsyncMock(return_value={"version": 3}),
+        sheet_page=AsyncMock(return_value=_sheet([7419])),
+        sheet_permissions=AsyncMock(return_value=[PermissionTokens.email("reader@example.com")]),
+    )
+    integration.client = AsyncMock(return_value=client)
+
+    found, cursors = await integration.files_discovery()
+
+    assert found == []
+    assert cursors == {"sheet_versions": {"123": 3}}
+    client.sheet_page.assert_awaited_once()
+
+
+async def test_share_changes_update_acl_without_sheet_content_change():
+    ref = "sheets/123/pages/1"
+    stored = {ref: SimpleNamespace(
+        content_hash="old", permissions=[PermissionTokens.email("former@example.com")], status="success"
+    )}
+    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
+    client = SimpleNamespace(
+        get=AsyncMock(return_value={"version": 3}),
+        sheet_page=AsyncMock(return_value=_sheet([7419])),
+        sheet_permissions=AsyncMock(return_value=[PermissionTokens.email("new@example.com")]),
+    )
+    integration.client = AsyncMock(return_value=client)
+
+    found, _ = await integration.files_discovery()
+
+    assert [(item.reference, item.change_kind, item.permissions) for item in found] == [
+        (ref, ChangeKind.PERMISSIONS_CHANGED, [PermissionTokens.email("new@example.com")])
+    ]
+
+
+async def test_shares_include_direct_workspace_paginated_and_group_members():
+    client = smartsheet.SmartsheetClient(_credentials())
+
+    async def get(path, *, params=None):
+        if path == "groups/9":
+            return {"members": [{"email": "group@example.com"}]}
+        if params["sharingInclude"] == "WORKSPACE":
+            return {"items": [{"type": "USER", "email": "workspace@example.com"}]}
+        if params.get("lastKey"):
+            return {"items": [{"type": "GROUP", "groupId": 9}]}
+        return {"items": [{"type": "USER", "email": "direct@example.com"}], "lastKey": "next"}
+
+    client.get = AsyncMock(side_effect=get)
+    permissions = await client.sheet_permissions("123", {"owner": "Owner@example.com"})
+
+    assert permissions == sorted(PermissionTokens.email(email) for email in (
+        "owner@example.com", "direct@example.com", "workspace@example.com", "group@example.com"
+    ))
+    assert client.get.await_count == 4
+
+
+async def test_download_renders_column_names_and_rejects_unselected_sheet():
+    integration = _indexer(roots=["123"])
+    client = SimpleNamespace(sheet_page=AsyncMock(return_value=_sheet([7419])))
+    integration.client = AsyncMock(return_value=client)
+
+    document = await integration.get_files_from_path("sheets/123/pages/1")
+    assert "Amount: 7419" in document.read().decode("utf-8")
+    with pytest.raises(AccessDenied):
+        await integration.get_files_from_path("sheets/456/pages/1")
+
+
+async def test_sheet_browser_reads_every_page():
+    integration = _indexer(roots=[])
+    client = SimpleNamespace(get=AsyncMock(side_effect=[
+        {"data": [{"id": 1, "name": "Zeta"}], "totalPages": 2},
+        {"data": [{"id": 2, "name": "Alpha"}], "totalPages": 2},
+    ]))
+    integration.client = AsyncMock(return_value=client)
+
+    nodes, truncated = await integration.list_tree()
+
+    assert [(node.name, node.path) for node in nodes] == [("Alpha", "2"), ("Zeta", "1")]
+    assert not truncated
+    assert client.get.await_count == 2
