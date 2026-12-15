@@ -19,6 +19,11 @@ APP_SOURCE_BY_SOURCE = {
     SourceEnum.teams: SourceEnum.microsoft_oauth_app,
     SourceEnum.sharepoint: SourceEnum.microsoft_oauth_app,
     SourceEnum.outlook_mailbox: SourceEnum.microsoft_oauth_app,
+    SourceEnum.power_bi: SourceEnum.microsoft_oauth_app,
+    SourceEnum.notion: SourceEnum.notion_oauth_app,
+    SourceEnum.github: SourceEnum.github_oauth_app,
+    SourceEnum.box: SourceEnum.box_oauth_app,
+    SourceEnum.salesforce: SourceEnum.salesforce_oauth_app,
 }
 
 

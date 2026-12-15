@@ -1,9 +1,12 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from q99_utils.enums import DatabaseBackendEnum, IntegrationTypeEnum, SourceEnum
 
 
 class OnboardingData(BaseModel):
+    # An app on the app platform brings its own fields, named as the platform names them.
+    model_config = ConfigDict(extra="allow")
+
     id: str | None = Field(default=None)
     source: SourceEnum = Field(...)
     integration_type: IntegrationTypeEnum = Field(default=None)
