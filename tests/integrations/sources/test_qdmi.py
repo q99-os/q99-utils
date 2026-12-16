@@ -26,13 +26,13 @@ c = measure q;
 
 
 @pytest.fixture
-def integration():
+def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
 
 
-async def wait_until_done(integration, job, timeout_s=30.0):
+async def wait_until_done(qpu, job, timeout_s=30.0):
     deadline = asyncio.get_running_loop().time() + timeout_s
-    while (status := await integration.get_status(job)) is not JobStatus.DONE:
+    while (status := await qpu.get_status(job)) is not JobStatus.DONE:
         assert asyncio.get_running_loop().time() < deadline, f"job still {status} after {timeout_s} s"
         await asyncio.sleep(0.05)
 
@@ -55,37 +55,37 @@ def test_the_integrations_import_without_the_quantum_extra():
     assert "install q99-utils[quantum]" in run.stderr
 
 
-def test_qdmi_is_a_quantum_computer_integration(integration):
-    assert isinstance(integration, QPUIntegration)
+def test_qdmi_is_a_quantum_computer_integration(qpu):
+    assert isinstance(qpu, QPUIntegration)
 
 
-async def test_a_bell_circuit_runs_on_the_simulator(integration):
-    job = await integration.submit(SIMULATOR, BELL, shots=1000)
-    await wait_until_done(integration, job)
+async def test_a_bell_circuit_runs_on_the_simulator(qpu):
+    job = await qpu.submit(SIMULATOR, BELL, shots=1000)
+    await wait_until_done(qpu, job)
 
-    result = await integration.get_result(job)
+    result = await qpu.get_result(job)
 
     assert set(result.counts) <= {"00", "11"}
     assert sum(result.counts.values()) == 1000
 
 
-async def test_a_job_without_shots_is_refused_before_it_reaches_the_device(integration, monkeypatch):
+async def test_a_job_without_shots_is_refused_before_it_reaches_the_device(qpu, monkeypatch):
     sent = []
     monkeypatch.setattr("q99_utils.integrations.sources.qdmi._submit", lambda *args: sent.append(args))
 
     with pytest.raises(ValueError):
-        await integration.submit(SIMULATOR, BELL, shots=0)
+        await qpu.submit(SIMULATOR, BELL, shots=0)
 
     assert sent == []
 
 
-async def test_an_unknown_job_is_not_found(integration):
+async def test_an_unknown_job_is_not_found(qpu):
     stranger = JobRef(device_id=SIMULATOR, vendor_job_id="never-submitted", shots=10)
 
     with pytest.raises(ResourceNotFound):
-        await integration.get_status(stranger)
+        await qpu.get_status(stranger)
 
 
-async def test_an_unknown_device_is_an_integration_error(integration):
+async def test_an_unknown_device_is_an_integration_error(qpu):
     with pytest.raises(IntegrationError, match="no.such.device"):
-        await integration.submit("no.such.device", BELL, shots=10)
+        await qpu.submit("no.such.device", BELL, shots=10)
