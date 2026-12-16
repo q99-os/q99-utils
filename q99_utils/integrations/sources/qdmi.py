@@ -1,7 +1,7 @@
 """Quantum computers and simulators reached through MQT Core's QDMI driver.
 
-Needs the ``quantum`` extra. MQT Core's calls block, so they run in a worker
-thread.
+Needs the ``quantum`` extra. MQT Core's calls block, so each one runs in a
+worker thread to keep the event loop free.
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ class QDMIIntegration(QPUIntegration):
         self._jobs: dict[str, Any] = {}
 
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
-        """Send an OpenQASM 3 program; returns at once, before it runs."""
-        # Checked here, not only by JobRef: by then the job would already be on the device.
+        """Send an OpenQASM 3 program. Returns right away, before the program runs."""
+        # JobRef checks shots too, but only after the job has reached the device.
         if shots <= 0:
             raise ValueError(f"shots must be positive, got {shots}")
         job = await asyncio.to_thread(_submit, device_id, program, shots)
@@ -39,7 +39,7 @@ class QDMIIntegration(QPUIntegration):
         return JobStatus(status.name)
 
     async def get_result(self, job: JobRef) -> JobResult:
-        """The measurements of a DONE job."""
+        """The measurements of a job whose status is DONE."""
         counts = await asyncio.to_thread(self._job(job).get_counts)
         return JobResult(counts=dict(counts))
 

@@ -128,26 +128,25 @@ async def _credential_error(request, exc):
 `CredentialValidationError.message` is written for end users and is safe to
 return in a response body; provider internals are logged, never included.
 
-An integration should let out only these. A module may define its own exception
-as an internal signal, caught in the same module to decide what to do next
-(`FolderNameNotFound` and `ChangesTokenExpired` in Google Drive,
-`DelegatedTokenExpired` in Microsoft Graph); those never reach a host. A
-vendor's own exception (an SDK's `RuntimeError`, a `KeyError` from a lookup) is
-turned into one of the errors below at the integration's edge, with `raise ...
-from exc` so the cause stays in the traceback:
+The errors in the table below are the only ones an integration should raise.
+When a vendor's SDK raises its own error (a `RuntimeError`, say), the
+integration catches it and raises one of these instead, with
+`raise ... from exc` so the original error still shows in the traceback.
 
-| Error | Means | Retry? | Who can fix it | Hosts usually answer |
-|---|---|---|---|---|
-| `CredentialValidationError` | the credential was checked and refused; `message` is safe to show | no | the user, with other credentials | 422 |
-| `ResourceNotFound` | the provider says it's gone (a file, a site, a job) | no: prune it | nobody | 404 |
-| `AccessDenied` | the token is valid, but this one resource is off-limits | no, not for this resource | the resource's owner | the host's call |
-| `CredentialExpired` | the refresh token is dead | never | the credential's owner, by reconnecting | the host's call |
-| `AppCredentialExpired` | the company's OAuth app was refused, not the credential | no | an administrator | the host's call |
-| `IntegrationError` | the provider failed in a way none of the above describes | depends on the cause | — | the host's call |
+| Error | When it happens | What to do |
+|---|---|---|
+| `CredentialValidationError` | The credentials were checked and they're wrong. `message` is safe to show the user. | Ask the user for other credentials (usually a 422). |
+| `ResourceNotFound` | The file, site or job doesn't exist, or not anymore. | Forget it; retrying won't help (usually a 404). |
+| `AccessDenied` | The credentials work, but not for this one thing. | Its owner has to grant access. |
+| `CredentialExpired` | The user's login has expired for good. | The user has to reconnect. |
+| `AppCredentialExpired` | The company's OAuth app was rejected, not the user's login. | An admin has to fix the app. |
+| `IntegrationError` | Anything else that went wrong on the vendor's side. | Depends on the cause. |
 
-A caller's own mistake, such as `shots=0`, is a plain `ValueError`: no provider
-was involved. If a source ever needs a finer error, it subclasses one of these,
-so a host that only knows this table still handles it.
+If the caller passes something invalid, like `shots=0`, that's a plain
+`ValueError`: the vendor was never contacted.
+
+Need something more specific? Subclass one of these, so hosts that only know
+this table still handle it.
 
 ## Adding an integration
 
