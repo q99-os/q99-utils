@@ -7,22 +7,28 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
-from typing import Any
 
 from mqt.core import qdmi
 
 from q99_utils.enums import SourceEnum
+from q99_utils.integrations.core.context import IntegrationContext
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.core.qpu import JobRef, JobResult, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import register
+from q99_utils.um_sdk import UserManagerSDK
 
 
 @register(SourceEnum.qdmi)
 class QDMIIntegration(QPUIntegration):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        source: SourceEnum,
+        um_sdk: UserManagerSDK,
+        context: IntegrationContext | None = None,
+    ) -> None:
+        super().__init__(source=source, um_sdk=um_sdk, context=context)
         # Live job handles, by vendor job id. They don't survive a restart.
-        self._jobs: dict[str, Any] = {}
+        self._jobs: dict[str, qdmi.Job] = {}
 
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
         """Send an OpenQASM 3 program. Returns right away, before the program runs."""
@@ -43,14 +49,14 @@ class QDMIIntegration(QPUIntegration):
         counts = await asyncio.to_thread(self._job(job).get_counts)
         return JobResult(counts=dict(counts))
 
-    def _job(self, job: JobRef) -> Any:
+    def _job(self, job: JobRef) -> qdmi.Job:
         try:
             return self._jobs[job.vendor_job_id]
         except KeyError:
-            raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.", source="qdmi") from None
+            raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
 
 
-def _submit(device_id: str, program: str, shots: int) -> Any:
+def _submit(device_id: str, program: str, shots: int) -> qdmi.Job:
     # builtin_driver opens only this device; qdmi.open_device would start every
     # installed one, and Braket's then waits on the AWS metadata service.
     try:
