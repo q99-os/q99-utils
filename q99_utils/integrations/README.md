@@ -136,7 +136,7 @@ integration catches it and raises one of these instead, with
 | Error | When it happens | What to do |
 |---|---|---|
 | `CredentialValidationError` | The credentials were checked and they're wrong. `message` is safe to show the user. | Ask the user for other credentials (usually a 422). |
-| `ResourceNotFound` | The file, site or job doesn't exist, or not anymore. | Forget it; retrying won't help (usually a 404). |
+| `ResourceNotFound` | The file, site or job can't be found. | Retrying the same call won't help (usually a 404). A job that can't be found may still be running at the vendor, so don't submit it again. |
 | `AccessDenied` | The credentials work, but not for this one thing. | Its owner has to grant access. |
 | `CredentialExpired` | The user's login has expired for good. | The user has to reconnect. |
 | `AppCredentialExpired` | The company's OAuth app was rejected, not the user's login. | An admin has to fix the app. |
