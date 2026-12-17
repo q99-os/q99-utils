@@ -11,7 +11,7 @@ from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import get_integration_class
-from q99_utils.integrations.sources.qdmi import QDMIIntegration
+from q99_utils.integrations.sources.qdmi import DeviceOpener, QDMIIntegration
 
 SIMULATOR = "mqt.ddsim.default"
 
@@ -36,9 +36,34 @@ class FakeJob:
         return self._counts
 
 
+class FakeDevice:
+    """Stands in for an opened MQT device that accepts the job."""
+
+    def __init__(self, job: FakeJob) -> None:
+        self._job = job
+
+    def submit_job(self, program: str, program_format: object, num_shots: int) -> FakeJob:
+        return self._job
+
+
+class RefusingDevice:
+    """Stands in for an opened MQT device that refuses the job, the way MQT reports it."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def submit_job(self, program: str, program_format: object, num_shots: int) -> FakeJob:
+        raise self._error
+
+
 @pytest.fixture
 def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
+
+
+def qpu_opening(open_device: DeviceOpener) -> QDMIIntegration:
+    """An integration that opens devices with the given fake instead of MQT."""
+    return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), open_device=open_device)
 
 
 async def wait_until_done(qpu, job, timeout_s=30.0):
@@ -80,14 +105,14 @@ async def test_a_bell_circuit_runs_on_the_simulator(qpu):
     assert sum(result.counts.values()) == 1000
 
 
-async def test_a_job_without_shots_is_refused_before_it_reaches_the_device(qpu, monkeypatch):
-    sent = []
-    monkeypatch.setattr("q99_utils.integrations.sources.qdmi._submit", lambda *args: sent.append(args))
+async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
+    opened = []
+    qpu = qpu_opening(opened.append)
 
     with pytest.raises(ValueError):
         await qpu.submit(SIMULATOR, BELL, shots=0)
 
-    assert sent == []
+    assert opened == []
 
 
 async def test_an_unknown_job_is_not_found(qpu):
@@ -102,16 +127,12 @@ async def test_an_unknown_device_is_an_integration_error(qpu):
         await qpu.submit("no.such.device", BELL, shots=10)
 
 
-async def test_two_devices_can_use_the_same_job_id(qpu, monkeypatch):
-    jobs_by_device = {
-        "device.a": FakeJob("7", {"00": 10}),
-        "device.b": FakeJob("7", {"11": 10}),
+async def test_two_devices_can_use_the_same_job_id():
+    devices = {
+        "device.a": FakeDevice(FakeJob("7", {"00": 10})),
+        "device.b": FakeDevice(FakeJob("7", {"11": 10})),
     }
-
-    monkeypatch.setattr(
-        "q99_utils.integrations.sources.qdmi._submit",
-        lambda device_id, program, shots: jobs_by_device[device_id],
-    )
+    qpu = qpu_opening(lambda device_id: devices[device_id])
 
     on_a = await qpu.submit("device.a", BELL, shots=10)
     on_b = await qpu.submit("device.b", BELL, shots=10)
@@ -120,14 +141,27 @@ async def test_two_devices_can_use_the_same_job_id(qpu, monkeypatch):
     assert (await qpu.get_result(on_b)).counts == {"11": 10}
 
 
-async def test_a_job_asked_for_on_another_device_is_not_found(qpu, monkeypatch):
-    monkeypatch.setattr(
-        "q99_utils.integrations.sources.qdmi._submit",
-        lambda device_id, program, shots: FakeJob("7", {"00": 10}),
-    )
+async def test_a_job_asked_for_on_another_device_is_not_found():
+    qpu = qpu_opening(lambda device_id: FakeDevice(FakeJob("7", {"00": 10})))
     job = await qpu.submit("device.a", BELL, shots=10)
 
     on_another_device = job.model_copy(update={"device_id": "device.b"})
 
     with pytest.raises(ResourceNotFound):
         await qpu.get_status(on_another_device)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        RuntimeError("Submitting job: Permission denied."),
+        ValueError("Submitting job: Invalid argument."),
+    ],
+)
+async def test_a_device_that_refuses_the_job_is_an_integration_error(refusal):
+    qpu = qpu_opening(lambda device_id: RefusingDevice(refusal))
+
+    with pytest.raises(IntegrationError, match=str(refusal)) as refused:
+        await qpu.submit(SIMULATOR, BELL, shots=10)
+
+    assert SIMULATOR in str(refused.value)
