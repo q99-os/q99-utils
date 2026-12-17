@@ -27,8 +27,9 @@ class QDMIIntegration(QPUIntegration):
         context: IntegrationContext | None = None,
     ) -> None:
         super().__init__(source=source, um_sdk=um_sdk, context=context)
-        # Live job handles, by vendor job id. They don't survive a restart.
-        self._jobs: dict[str, qdmi.Job] = {}
+        # Live job handles, by device and vendor job id: two devices can hand
+        # out the same job id. They don't survive a restart.
+        self._jobs: dict[tuple[str, str], qdmi.Job] = {}
 
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
         """Send an OpenQASM 3 program. Returns right away, before the program runs."""
@@ -37,7 +38,7 @@ class QDMIIntegration(QPUIntegration):
             raise ValueError(f"shots must be positive, got {shots}")
         job = await asyncio.to_thread(_submit, device_id, program, shots)
         ref = JobRef(device_id=device_id, vendor_job_id=str(job.id), shots=shots)
-        self._jobs[ref.vendor_job_id] = job
+        self._jobs[(ref.device_id, ref.vendor_job_id)] = job
         return ref
 
     async def get_status(self, job: JobRef) -> JobStatus:
@@ -51,7 +52,7 @@ class QDMIIntegration(QPUIntegration):
 
     def _job(self, job: JobRef) -> qdmi.Job:
         try:
-            return self._jobs[job.vendor_job_id]
+            return self._jobs[(job.device_id, job.vendor_job_id)]
         except KeyError:
             raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
 

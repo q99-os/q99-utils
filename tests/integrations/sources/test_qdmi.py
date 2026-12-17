@@ -25,6 +25,17 @@ c = measure q;
 """
 
 
+class FakeJob:
+    """Stands in for MQT's qdmi.Job: an id and counts we choose."""
+
+    def __init__(self, job_id: str, counts: dict[str, int]) -> None:
+        self.id = job_id
+        self._counts = counts
+
+    def get_counts(self) -> dict[str, int]:
+        return self._counts
+
+
 @pytest.fixture
 def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
@@ -89,3 +100,34 @@ async def test_an_unknown_job_is_not_found(qpu):
 async def test_an_unknown_device_is_an_integration_error(qpu):
     with pytest.raises(IntegrationError, match="no.such.device"):
         await qpu.submit("no.such.device", BELL, shots=10)
+
+
+async def test_two_devices_can_use_the_same_job_id(qpu, monkeypatch):
+    jobs_by_device = {
+        "device.a": FakeJob("7", {"00": 10}),
+        "device.b": FakeJob("7", {"11": 10}),
+    }
+
+    monkeypatch.setattr(
+        "q99_utils.integrations.sources.qdmi._submit",
+        lambda device_id, program, shots: jobs_by_device[device_id],
+    )
+
+    on_a = await qpu.submit("device.a", BELL, shots=10)
+    on_b = await qpu.submit("device.b", BELL, shots=10)
+
+    assert (await qpu.get_result(on_a)).counts == {"00": 10}
+    assert (await qpu.get_result(on_b)).counts == {"11": 10}
+
+
+async def test_a_job_asked_for_on_another_device_is_not_found(qpu, monkeypatch):
+    monkeypatch.setattr(
+        "q99_utils.integrations.sources.qdmi._submit",
+        lambda device_id, program, shots: FakeJob("7", {"00": 10}),
+    )
+    job = await qpu.submit("device.a", BELL, shots=10)
+
+    on_another_device = job.model_copy(update={"device_id": "device.b"})
+
+    with pytest.raises(ResourceNotFound):
+        await qpu.get_status(on_another_device)
