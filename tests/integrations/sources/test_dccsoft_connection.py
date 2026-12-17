@@ -1,5 +1,6 @@
 """Datawell and Wellprod: the connection test and reading a view."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
 import httpx
@@ -196,25 +197,71 @@ async def test_read_view_pages_until_a_short_page(install):
     assert all(r.method in ("POST", "GET") for r in requests)
 
 
-async def test_read_view_logs_in_again_once_when_the_token_expires(install):
+async def test_read_view_logs_in_again_once_and_retries_the_same_page(install):
     logins = []
-    tokens_seen = []
+    seen = []
+    pages = {"1": [{"pozo": "A"}], "2": [{"pozo": "B"}], "3": []}
 
     def handler(request):
         if request.method == "POST":
             logins.append(request)
             return httpx.Response(200, json={"token": f"jwt{len(logins)}"})
-        tokens_seen.append(request.headers["Authorization"])
-        if request.headers["Authorization"] == "Bearer jwt1":
+        page = request.url.params["page"]
+        seen.append((page, request.headers["Authorization"]))
+        if page == "2" and request.headers["Authorization"] == "Bearer jwt1":
             return httpx.Response(401)
-        return httpx.Response(200, json=[{"pozo": "A"}])
+        return httpx.Response(200, json=pages[page])
 
     install(handler)
     integration, data = _reader()
 
-    assert await integration.read_view("q99_wells", data) == [{"pozo": "A"}]
+    assert await integration.read_view("q99_wells", data, page_size=1) == [{"pozo": "A"}, {"pozo": "B"}]
     assert len(logins) == 2
-    assert tokens_seen == ["Bearer jwt1", "Bearer jwt2"]
+    assert seen == [("1", "Bearer jwt1"), ("2", "Bearer jwt1"), ("2", "Bearer jwt2"), ("3", "Bearer jwt2")]
+
+
+async def test_read_view_sends_filters_with_the_paging(install):
+    gets = []
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"token": "jwt"})
+        gets.append(request)
+        return httpx.Response(200, json=[{"well_id": 193}])
+
+    install(handler)
+    integration, data = _reader(SourceEnum.datawell)
+
+    assert await integration.read_view("q99_evento", data, filters={"well_id": 193}) == [{"well_id": 193}]
+    assert dict(gets[0].url.params) == {"well_id": "193", "page": "1", "size": "2000"}
+
+
+async def test_concurrent_reads_with_the_stored_credential_log_in_once(install):
+    logins = []
+
+    async def handler(request):
+        if request.method == "POST":
+            logins.append(request)
+            await asyncio.sleep(0.01)
+            return httpx.Response(200, json={"token": "jwt"})
+        return httpx.Response(200, json=[{"pozo": request.url.params["pozo"]}])
+
+    install(handler)
+    um_sdk = AsyncMock()
+    um_sdk.get_credential.return_value = {
+        "source": "wellprod", "integration_type": "external_api",
+        "api_base": "https://example.com/wp-rest", "username": "reader", "password": "secret",
+    }
+    integration = WellprodIntegration(source=SourceEnum.wellprod, um_sdk=um_sdk)
+    integration.credential_id = "cred-1"
+
+    results = await asyncio.gather(*(
+        integration.read_view("dashboard_downtimes", filters={"pozo": name}) for name in ("A", "B", "C")
+    ))
+
+    assert results == [[{"pozo": "A"}], [{"pozo": "B"}], [{"pozo": "C"}]]
+    assert len(logins) == 1
+    assert um_sdk.get_credential.await_count == 1
 
 
 async def test_read_view_denied_after_logging_in_again_is_a_credential_error(install):
