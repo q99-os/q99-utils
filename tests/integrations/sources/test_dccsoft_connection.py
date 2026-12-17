@@ -174,7 +174,7 @@ def _reader(source=SourceEnum.wellprod):
 
 async def test_read_view_pages_until_a_short_page(install):
     requests = []
-    pages = {"0": [{"pozo": "A"}, {"pozo": "B"}], "1": [{"pozo": "C"}, {"pozo": "D"}], "2": [{"pozo": "E"}]}
+    pages = {"1": [{"pozo": "A"}, {"pozo": "B"}], "2": [{"pozo": "C"}, {"pozo": "D"}], "3": [{"pozo": "E"}]}
 
     def handler(request):
         requests.append(request)
@@ -191,6 +191,7 @@ async def test_read_view_pages_until_a_short_page(install):
     gets = [r for r in requests if r.method == "GET"]
     assert [r.url.path for r in gets] == ["/wp-rest/api/vistas/q99_wells/pagina"] * 3
     assert [r.url.params["size"] for r in gets] == ["2"] * 3
+    assert [r.url.params["page"] for r in gets] == ["1", "2", "3"]
     assert all(r.headers["Authorization"] == "Bearer jwt" for r in gets)
     assert all(r.method in ("POST", "GET") for r in requests)
 

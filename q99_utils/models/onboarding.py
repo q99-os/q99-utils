@@ -28,6 +28,9 @@ class OnboardingData(BaseModel):
     url: str | None = Field(default=None)
     username: str | None = Field(default=None)
     password: str | None = Field(default=None)
+    # Datawell's daily mud sync takes a login of its own
+    sync_username: str | None = Field(default=None)
+    sync_password: str | None = Field(default=None)
     database_name: str | None = Field(default=None)
     host: str | None = Field(default=None)
     port: str | None = Field(default=None)

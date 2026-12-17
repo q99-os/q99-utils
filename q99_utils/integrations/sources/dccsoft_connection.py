@@ -107,8 +107,9 @@ class DccsoftConnectionIntegration(SourceIntegrationInterface):
             async with httpx.AsyncClient(timeout=READ_TIMEOUT) as client:
                 base_url, token = await self._login(client, credentials)
                 logged_in_again = False
-                page = 0
-                while page < MAX_PAGES:
+                # pages count from 1: page 0 is served as page 1 again
+                page = 1
+                while page <= MAX_PAGES:
                     response = await client.get(
                         f"{base_url}/api/vistas/{quote(view, safe='')}/pagina",
                         params={"page": page, "size": page_size},
