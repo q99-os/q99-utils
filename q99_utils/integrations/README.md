@@ -116,8 +116,9 @@ clear error at the point of use, not at construction.
 
 ## Errors
 
-Integrations raise the framework-agnostic errors in `exceptions.py`. The host
-maps them at its edge — for FastAPI:
+Integrations raise the errors defined in `integrations/core/exceptions.py`. They
+don't depend on any web framework: turning them into HTTP responses is the
+host's job. For example, in FastAPI:
 
 ```python
 @app.exception_handler(CredentialValidationError)
@@ -128,25 +129,21 @@ async def _credential_error(request, exc):
 `CredentialValidationError.message` is written for end users and is safe to
 return in a response body; provider internals are logged, never included.
 
-The errors in the table below are the only ones an integration should raise.
-When a vendor's SDK raises its own error (a `RuntimeError`, say), the
-integration catches it and raises one of these instead, with
-`raise ... from exc` so the original error still shows in the traceback.
+`IntegrationError` is the parent of all the others, so catching it catches every
+one of them.
 
-| Error | When it happens | What to do |
+| Error | What it means | What the host can do |
 |---|---|---|
-| `CredentialValidationError` | The credentials were checked and they're wrong. `message` is safe to show the user. | Ask the user for other credentials (usually a 422). |
-| `ResourceNotFound` | The file, site or job can't be found. | Retrying the same call won't help (usually a 404). A job that can't be found may still be running at the vendor, so don't submit it again. |
-| `AccessDenied` | The credentials work, but not for this one thing. | Its owner has to grant access. |
+| `CredentialValidationError` | The provider checked the credentials and refused them. `message` is safe to show the user. | Ask for other credentials (usually a 422). |
+| `ResourceNotFound` | The provider says the resource doesn't exist, or not anymore. | Stop asking for it; retrying won't help (usually a 404). |
+| `AccessDenied` | The credentials work, but the provider refuses this one resource. | Its owner has to grant access. |
 | `CredentialExpired` | The user's login has expired for good. | The user has to reconnect. |
-| `AppCredentialExpired` | The company's OAuth app was rejected, not the user's login. | An admin has to fix the app. |
-| `IntegrationError` | Anything else that went wrong on the vendor's side. | Depends on the cause. |
+| `AppCredentialExpired` | The provider refused the company's OAuth app, not the user's login. | An administrator has to fix the app. |
+| `IntegrationError` | Anything else that went wrong at the provider. | Depends on the cause. |
 
-If the caller passes something invalid, like `shots=0`, that's a plain
-`ValueError`: the vendor was never contacted.
-
-Need something more specific? Subclass one of these, so hosts that only know
-this table still handle it.
+A mistake by the caller, such as `shots=0`, is a plain `ValueError`: the
+provider was never contacted. Some older integrations don't follow this yet and
+still let their SDK's own errors through.
 
 ## Adding an integration
 
