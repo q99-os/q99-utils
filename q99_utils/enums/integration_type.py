@@ -18,6 +18,17 @@ class IntegrationTypeEnum(StrEnum):
     sso = "sso"
     oauth_app = "oauth_app"
     mailbox = "mailbox"
+    project_management = "project_management"
+    erp = "erp"
+    procurement = "procurement"
+    hr = "hr"
+    service_management = "service_management"
+    crm = "crm"
+    business_intelligence = "business_intelligence"
+    knowledge_base = "knowledge_base"
+    code_repository = "code_repository"
+    spreadsheet_database = "spreadsheet_database"
+    cloud_storage = "cloud_storage"
 
 
 __all__ = ["IntegrationTypeEnum"]

@@ -182,8 +182,9 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
 
         One header per phase — each is a full path, so pooling them interleaves
         into a sawtooth. The current one wins: stations carrying ``offset_north``
-        first, then most recently updated. Ordered by the survey's own
-        ``sequence_no``, so a sidetrack keeps its running order.
+        first, then most recently updated, then the deepest path, then the id, so
+        two headers saved together always resolve the same way. Ordered by the
+        survey's own ``sequence_no``, so a sidetrack keeps its running order.
 
         A well whose ACTUAL definitive was never compiled still has its measured
         runs: its drilled pass is stitched from them (:func:`stitch_measured_runs`).
@@ -202,7 +203,16 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
                                 WHERE o.def_survey_header_id = h.def_survey_header_id
                                   AND o.offset_north IS NOT NULL
                             ) THEN 0 ELSE 1 END,
-                            h.update_date DESC
+                            h.update_date DESC,
+                            CASE WHEN (
+                                SELECT MAX(d.md) FROM CD_DEFINITIVE_SURVEY_STATION d
+                                WHERE d.def_survey_header_id = h.def_survey_header_id
+                            ) IS NULL THEN 1 ELSE 0 END,
+                            (
+                                SELECT MAX(d.md) FROM CD_DEFINITIVE_SURVEY_STATION d
+                                WHERE d.def_survey_header_id = h.def_survey_header_id
+                            ) DESC,
+                            h.def_survey_header_id
                     ) AS rn
                 FROM CD_DEFINITIVE_SURVEY_HEADER h
                 WHERE
@@ -343,6 +353,37 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
             WHERE well_id = ?
         """
         return await self._driver.query(sql=self._compile(sql), params=(well_id,))
+
+    async def fetch_report_day_phases(self, well_id: str) -> list[dict]:
+        """The phases booked on the daily report of each casing run's and cement job's own report date, in the same
+        event: one row per record and phase, ``record`` being ``casing`` (``id`` its assembly) or ``cement`` (``id``
+        its job). Neither report carries a phase of its own; this is the record that ties it to one."""
+        day_phases = """
+            INNER JOIN DM_REPORT_JOURNAL crj
+                ON crj.report_journal_id = r.report_journal_id
+            INNER JOIN DM_REPORT_JOURNAL rj
+                ON rj.well_id = r.well_id
+                AND rj.event_id = crj.event_id
+                AND rj.date_report = crj.date_report
+            INNER JOIN DM_DAILY d
+                ON d.report_journal_id = rj.report_journal_id
+            INNER JOIN DM_ACTIVITY act
+                ON act.well_id = d.well_id
+                AND act.daily_id = d.daily_id
+            WHERE
+                r.well_id = ?
+                AND act.activity_phase IS NOT NULL
+        """
+        sql = f"""
+            SELECT DISTINCT 'casing' AS record, r.assembly_id AS id, act.activity_phase
+            FROM DM_CASING r
+            {day_phases}
+            UNION
+            SELECT DISTINCT 'cement' AS record, r.cement_job_id AS id, act.activity_phase
+            FROM CD_CEMENT_JOB r
+            {day_phases}
+        """
+        return await self._driver.query(sql=self._compile(sql), params=(well_id, well_id))
 
     async def fetch_logs(self, well_id: str) -> list[dict]:
         """Wireline logging jobs: type, reason, contractor and engineer, start and end, hours logging, length
@@ -559,7 +600,7 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
             FROM CD_ASSEMBLY_COMP cac
             JOIN CD_ASSEMBLY ca ON ca.assembly_id = cac.assembly_id
             WHERE ca.assembly_id IN (SELECT assembly_id FROM DM_BHA_RUN WHERE well_id = ?)
-            ORDER BY ca.assembly_name, cac.sequence_no
+            ORDER BY ca.assembly_name, ca.assembly_id, cac.sequence_no, cac.assembly_comp_id
         """
         return await self._driver.query(sql=self._compile(sql), params=(well_id,))
 

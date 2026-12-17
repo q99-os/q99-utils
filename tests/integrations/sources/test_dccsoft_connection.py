@@ -192,6 +192,7 @@ async def test_read_view_pages_until_a_short_page(install):
     gets = [r for r in requests if r.method == "GET"]
     assert [r.url.path for r in gets] == ["/wp-rest/api/vistas/q99_wells/pagina"] * 3
     assert [r.url.params["size"] for r in gets] == ["2"] * 3
+    assert [r.url.params["page"] for r in gets] == ["1", "2", "3"]
     assert all(r.headers["Authorization"] == "Bearer jwt" for r in gets)
     assert all(r.method in ("POST", "GET") for r in requests)
 

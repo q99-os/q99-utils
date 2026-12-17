@@ -184,6 +184,49 @@ async def test_download_failure_returns_none_instead_of_raising():
     assert await integration.get_files_from_path("s3://b/k.txt") is None
 
 
+async def test_fetching_a_bucket_file_lets_other_work_go_on():
+    import asyncio, time
+    from types import SimpleNamespace
+
+    ticks = 0
+    ticks_during = []
+
+    def slowly(real):
+        def call(*args, **kwargs):
+            before = ticks
+            time.sleep(0.2)
+            ticks_during.append(ticks - before)
+            return real(*args, **kwargs)
+        return call
+
+    class SlowFactory(FakeStorageFactory):
+        def get(self, provider, **credentials):
+            service = FakeStorageService()
+            body = SimpleNamespace(read=slowly(lambda: b"payload"))
+            service.download_bites_file = slowly(lambda container, key: body)
+            return service
+
+    integration = _integration(factory=SlowFactory())
+    done = False
+
+    async def fetch():
+        nonlocal done
+        data = await integration.get_files_from_path("s3://b/k.txt")
+        done = True
+        return data
+
+    async def other_work():
+        nonlocal ticks
+        while not done:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    data, _ = await asyncio.gather(fetch(), other_work())
+    assert data.read() == b"payload"
+    assert len(ticks_during) == 2
+    assert min(ticks_during) >= 5
+
+
 async def test_missing_storage_factory_fails_loudly():
     integration = BucketIntegration(
         source=SourceEnum.s3,

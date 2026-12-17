@@ -44,6 +44,9 @@ class OpenWellsAgentMapper(ABC):
     async def fetch_casing_runs(self, well_id: str) -> list[dict]: ...
 
     @abstractmethod
+    async def fetch_report_day_phases(self, well_id: str) -> list[dict]: ...
+
+    @abstractmethod
     async def fetch_pipe_tally(self, well_id: str) -> list[dict]: ...
 
     @abstractmethod

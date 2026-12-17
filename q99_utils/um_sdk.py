@@ -4,7 +4,7 @@ from fastapi import HTTPException, status
 from typing import List, Literal, Optional
 import httpx
 
-from q99_utils.environment import USER_MANAGER_URL
+from q99_utils.environment import SHARED_SSL_CONTEXT, USER_MANAGER_URL
 from q99_utils.models import (
     OnboardingData, UMMessage, UMTrace, UMTraceGroup, UMExport, UMCrontab, UMTaskSchedule,
     UMReport, UMReportSection,
@@ -18,7 +18,7 @@ class UserManagerSDK:
         self.api_key = api_key
         self.agent: str | None = None
         self.engine_key: str | None = None
-        self._client = httpx.AsyncClient(timeout=30.0)
+        self._client = httpx.AsyncClient(timeout=30.0, verify=SHARED_SSL_CONTEXT)
 
     def as_agent(self, agent: str, engine_key: str | None = None) -> "UserManagerSDK":
         """The same caller's client, writing as Quantos for `agent` (a key like `report.writer`). A person's
@@ -232,6 +232,12 @@ class UserManagerSDK:
         gave the branch first."""
         url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/branch-title/"
         return await self._request(method="POST", url=url, json={"title": title, "if_unnamed": True})
+
+    async def save_form(self, message_id: str, artifact_id: str, was: str, form: dict):
+        """Keep the latest state of a form on the answer that made it, leaving the rest of its metadata; refused (409)
+        unless the form is still in the status it `was` when the change was made."""
+        url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/form/"
+        return await self._request(method="POST", url=url, json={"artifact_id": artifact_id, "was": was, "form": form})
 
     async def patch_message(self, message_id:str, json:dict):
         message_url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/"
@@ -467,6 +473,12 @@ class UserManagerSDK:
         resolving a top-level comment cascades to its open replies."""
         url = f"{USER_MANAGER_URL}/v1/report-comments/{comment_id}/resolve/"
         return await self._request(method="POST", url=url)
+
+    async def update_report_comment(self, comment_id: str, body: str):
+        """Change a comment's text while it is unresolved. UM allows its author, and Quantos asked by the person
+        it wrote the comment for."""
+        url = f"{USER_MANAGER_URL}/v1/report-comments/{comment_id}/"
+        return await self._request(method="PATCH", url=url, json={"body": body})
 
     async def delete_report_comment(self, comment_id: str):
         """Remove a comment (UM soft-deletes; it drops out of every listing). Only the comment's

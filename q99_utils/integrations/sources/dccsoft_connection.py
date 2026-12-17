@@ -129,6 +129,7 @@ class DccsoftConnectionIntegration(SourceIntegrationInterface):
             async with httpx.AsyncClient(timeout=READ_TIMEOUT) as client:
                 base_url, token = await self._authenticate(client, data)
                 logged_in_again = False
+                # pages count from 1: page 0 is served as page 1 again
                 page = 1
                 while page <= MAX_PAGES:
                     response = await client.get(

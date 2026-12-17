@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 from fastapi import HTTPException, status
 
-from q99_utils.environment import WELLS_URL
+from q99_utils.environment import SHARED_SSL_CONTEXT, WELLS_URL
 
 # Every resource the service exposes, as its URL segment. Adding one is a one-line change.
 _RESOURCES = [
@@ -100,7 +100,7 @@ class WellsSDK:
             raise ValueError("Pass either access_token or api_key, not both")
         self.access_token = access_token
         self.api_key = api_key
-        self._client = httpx.AsyncClient(timeout=30.0)
+        self._client = httpx.AsyncClient(timeout=30.0, verify=SHARED_SSL_CONTEXT)
         for segment in _RESOURCES:
             setattr(self, segment.replace("-", "_"), _Resource(self, segment))
 

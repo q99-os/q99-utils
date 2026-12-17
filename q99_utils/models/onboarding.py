@@ -1,9 +1,12 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from q99_utils.enums import DatabaseBackendEnum, IntegrationTypeEnum, SourceEnum
 
 
 class OnboardingData(BaseModel):
+    # An app on the app platform brings its own fields, named as the platform names them.
+    model_config = ConfigDict(extra="allow")
+
     id: str | None = Field(default=None)
     source: SourceEnum = Field(...)
     integration_type: IntegrationTypeEnum = Field(default=None)
@@ -25,6 +28,9 @@ class OnboardingData(BaseModel):
     url: str | None = Field(default=None)
     username: str | None = Field(default=None)
     password: str | None = Field(default=None)
+    # Datawell's daily mud sync takes a login of its own
+    sync_username: str | None = Field(default=None)
+    sync_password: str | None = Field(default=None)
     database_name: str | None = Field(default=None)
     host: str | None = Field(default=None)
     port: str | None = Field(default=None)
