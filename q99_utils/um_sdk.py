@@ -474,6 +474,12 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/report-comments/{comment_id}/resolve/"
         return await self._request(method="POST", url=url)
 
+    async def update_report_comment(self, comment_id: str, body: str):
+        """Change a comment's text while it is unresolved. UM allows its author, and Quantos asked by the person
+        it wrote the comment for."""
+        url = f"{USER_MANAGER_URL}/v1/report-comments/{comment_id}/"
+        return await self._request(method="PATCH", url=url, json={"body": body})
+
     async def delete_report_comment(self, comment_id: str):
         """Remove a comment (UM soft-deletes; it drops out of every listing). Only the comment's
         own author can delete it, and only while it is unresolved — resolved history is

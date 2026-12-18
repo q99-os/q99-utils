@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from q99_utils.enums import DatabaseBackendEnum, IntegrationTypeEnum, SourceEnum
 
@@ -28,6 +28,9 @@ class OnboardingData(BaseModel):
     url: str | None = Field(default=None)
     username: str | None = Field(default=None)
     password: str | None = Field(default=None)
+    # Datawell's daily mud sync takes a login of its own
+    sync_username: str | None = Field(default=None)
+    sync_password: str | None = Field(default=None)
     database_name: str | None = Field(default=None)
     host: str | None = Field(default=None)
     port: str | None = Field(default=None)
@@ -42,6 +45,12 @@ class OnboardingData(BaseModel):
     mailbox_address: str | None = Field(default=None)
     pubsub_topic: str | None = Field(default=None)
     pubsub_audience: str | None = Field(default=None)
+
+    @field_validator("port", mode="before")
+    @classmethod
+    def _port_as_text(cls, value):
+        # a port saved as a number (5432) reads as "5432"
+        return str(value) if type(value) is int else value
 
 
 __all__ = ["OnboardingData"]
