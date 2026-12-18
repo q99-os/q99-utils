@@ -1,4 +1,9 @@
-"""Stand-ins for MQT Core's QDMI driver, devices and jobs, for the QDMI tests."""
+"""Stand-ins for MQT Core's QDMI driver, devices and jobs, for the QDMI tests.
+
+They answer with MQT's own types (``qdmi.Job.Status``, ``qdmi.ProgramFormat``) on
+purpose: they replace MQT, so they must look like MQT to ``qdmi.py``, the only
+module that translates MQT's types into ours.
+"""
 
 from unittest.mock import AsyncMock
 
@@ -16,6 +21,7 @@ class FakeJob:
         self._counts = counts
 
     def check(self) -> qdmi.Job.Status:
+        # MQT's status, not our JobStatus: get_status must do the translating.
         return qdmi.Job.Status.DONE
 
     def get_counts(self) -> dict[str, int]:
