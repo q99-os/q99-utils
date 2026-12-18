@@ -30,4 +30,5 @@ conviene `from q99_utils.enums import SourceEnum`.
 ```
 q99-utils              # base
 q99-utils[google]      # + la integración de Google Drive
+q99-utils[quantum]     # + MQT Core para la integración QDMI (computadoras cuánticas)
 ```
