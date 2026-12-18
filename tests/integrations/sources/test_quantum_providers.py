@@ -1,14 +1,16 @@
 """Quantum company connection probes never submit a paid job."""
 
+import sys
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from q99_utils.enums import SourceEnum
-from q99_utils.integrations.core.exceptions import CredentialValidationError
+from q99_utils.integrations.core.exceptions import CredentialValidationError, IntegrationError
 from q99_utils.integrations.core.registry import get_integration_class
 from q99_utils.integrations.sources.quantum_providers import (
-    AmazonBraketIntegration, IBMQuantumIntegration,
+    AmazonBraketIntegration, IBMQuantumIntegration, _braket_devices, _ibm_backends,
 )
 from q99_utils.models import OnboardingData
 
@@ -57,7 +59,61 @@ def test_braket_rejects_half_of_static_key_pair():
         source=SourceEnum.amazon_braket, integration_type="qpu",
         aws_region="us-east-1", aws_key="test-key",
     )
-    from q99_utils.integrations.sources.quantum_providers import _braket_devices
-
     with pytest.raises(CredentialValidationError):
         _braket_devices(data)
+
+
+def _ibm_sdk(monkeypatch):
+    sdk = ModuleType("qiskit_ibm_runtime")
+    errors = ModuleType("qiskit_ibm_runtime.exceptions")
+    errors.IBMAccountError = type("IBMAccountError", (Exception,), {})
+    errors.IBMInputValueError = type("IBMInputValueError", (Exception,), {})
+    errors.IBMNotAuthorizedError = type("IBMNotAuthorizedError", (Exception,), {})
+    sdk.QiskitRuntimeService = MagicMock()
+    monkeypatch.setitem(sys.modules, "qiskit_ibm_runtime", sdk)
+    monkeypatch.setitem(sys.modules, "qiskit_ibm_runtime.exceptions", errors)
+    return sdk, errors
+
+
+def test_ibm_probe_uses_the_supplied_key_and_lists_backends(monkeypatch):
+    data = OnboardingData(source=SourceEnum.ibm_quantum, integration_type="qpu", api_key="test-key")
+    sdk, _ = _ibm_sdk(monkeypatch)
+    _ibm_backends(data)
+
+    sdk.QiskitRuntimeService.assert_called_once_with(channel="ibm_quantum_platform", token="test-key", instance=None)
+    sdk.QiskitRuntimeService.return_value.backends.assert_called_once_with()
+
+
+def test_ibm_rejects_an_invalid_key(monkeypatch):
+    data = OnboardingData(source=SourceEnum.ibm_quantum, integration_type="qpu", api_key="invalid")
+    sdk, errors = _ibm_sdk(monkeypatch)
+    sdk.QiskitRuntimeService.side_effect = errors.IBMNotAuthorizedError("denied")
+    with pytest.raises(CredentialValidationError):
+        _ibm_backends(data)
+
+
+def test_braket_probe_uses_the_selected_region_without_submitting():
+    data = OnboardingData(source=SourceEnum.amazon_braket, integration_type="qpu", aws_region="us-east-1")
+    with patch("boto3.Session") as session:
+        _braket_devices(data)
+
+    session.assert_called_once_with(aws_access_key_id=None, aws_secret_access_key=None, region_name="us-east-1")
+    session.return_value.client.return_value.search_devices.assert_called_once_with(filters=[], maxResults=1)
+
+
+def test_braket_denied_access_is_reported_as_invalid_credentials():
+    from botocore.exceptions import ClientError
+
+    data = OnboardingData(source=SourceEnum.amazon_braket, integration_type="qpu", aws_region="us-east-1")
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "SearchDevices")
+    with patch("boto3.Session") as session:
+        session.return_value.client.return_value.search_devices.side_effect = denied
+        with pytest.raises(CredentialValidationError):
+            _braket_devices(data)
+
+
+def test_braket_unexpected_error_remains_an_integration_error():
+    data = OnboardingData(source=SourceEnum.amazon_braket, integration_type="qpu", aws_region="us-east-1")
+    with patch("boto3.Session", side_effect=RuntimeError("transport failed")):
+        with pytest.raises(IntegrationError):
+            _braket_devices(data)
