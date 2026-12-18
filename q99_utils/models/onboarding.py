@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from q99_utils.enums import DatabaseBackendEnum, IntegrationTypeEnum, SourceEnum
 
@@ -42,6 +42,12 @@ class OnboardingData(BaseModel):
     mailbox_address: str | None = Field(default=None)
     pubsub_topic: str | None = Field(default=None)
     pubsub_audience: str | None = Field(default=None)
+
+    @field_validator("port", mode="before")
+    @classmethod
+    def _port_as_text(cls, value):
+        # a port saved as a number (5432) reads as "5432"
+        return str(value) if type(value) is int else value
 
 
 __all__ = ["OnboardingData"]
