@@ -24,6 +24,7 @@ from q99_utils.integrations.sources.sharepoint import SharepointIntegration
 from q99_utils.integrations.sources.slack import SlackIntegration
 from q99_utils.integrations.sources.teams import TeamsIntegration
 from q99_utils.integrations.sources.wellprod import WellprodIntegration
+from q99_utils.integrations.sources.quantum_providers import AmazonBraketIntegration, IBMQuantumIntegration
 
 # Narrow on purpose: only a missing SDK is an absent extra, anything else is a bug.
 try:
@@ -71,6 +72,8 @@ __all__ = [
     "SlackIntegration",
     "TeamsIntegration",
     "WellprodIntegration",
+    "AmazonBraketIntegration",
+    "IBMQuantumIntegration",
 ]
 
 # Bound to None they would fail at call time; absent, the import fails where written.

@@ -24,10 +24,11 @@ google = [
 openwells = [
     "sqlglot==30.0.1",
 ]
-# Quantum computers through QDMI (MQT Core). 4.2.1 is what the Braket, IBM and
-# IQM QDMI devices need; it bundles the free DDSIM simulator used in tests.
+# Quantum computers through QDMI (MQT Core), IBM Quantum Runtime and Braket.
 quantum = [
     "mqt-core==4.2.1",
+    "qiskit-ibm-runtime==0.52.1",
+    "boto3>=1.43,<2",
 ]
 # Apps connected through the deployment's app platform, reached over MCP.
 app_platform = [
