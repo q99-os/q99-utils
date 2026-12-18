@@ -30,6 +30,7 @@ class IntegrationTypeEnum(StrEnum):
     code_repository = "code_repository"
     spreadsheet_database = "spreadsheet_database"
     cloud_storage = "cloud_storage"
+    qpu = "qpu"
 
 
 __all__ = ["IntegrationTypeEnum"]

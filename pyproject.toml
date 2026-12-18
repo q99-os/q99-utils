@@ -33,6 +33,8 @@ app_platform = [
 # tests. Upgrade it together with those device packages, which don't declare it.
 quantum = [
     "mqt-core==4.3.0",
+    "qiskit-ibm-runtime==0.52.1",
+    "boto3>=1.43,<2",
 ]
 
 [dependency-groups]
