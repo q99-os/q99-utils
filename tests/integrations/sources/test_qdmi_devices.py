@@ -5,10 +5,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from q99_utils.enums import SourceEnum
-from q99_utils.integrations.core.exceptions import ResourceNotFound
+from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
-from .qdmi_fakes import FakeDevice, FakeDriver, qpu_with
+from .qdmi_fakes import FakeDevice, FakeDriver, UnopenableDevice, qpu_with
 
 SIMULATOR = "mqt.ddsim.default"
 
@@ -48,3 +48,13 @@ async def test_an_unknown_device_is_never_opened():
         await qpu.get_device("does.not.exist")
 
     assert driver.opened == []
+
+
+async def test_an_installed_device_that_cannot_be_opened_is_an_integration_error():
+    braket = UnopenableDevice(RuntimeError("Allocating QDMI session: Fatal error."))
+    qpu = qpu_with(FakeDriver({"amazon.braket.sv1": braket}))
+
+    with pytest.raises(IntegrationError, match="amazon.braket.sv1") as failure:
+        await qpu.get_device("amazon.braket.sv1")
+
+    assert not isinstance(failure.value, ResourceNotFound)

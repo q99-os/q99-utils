@@ -5,6 +5,8 @@ purpose: they replace MQT, so they must look like MQT to ``qdmi.py``, the only
 module that translates MQT's types into ours.
 """
 
+from __future__ import annotations
+
 from unittest.mock import AsyncMock
 
 from mqt.core import qdmi
@@ -44,6 +46,10 @@ class FakeDevice:
         self._num_qubits = num_qubits
         self._formats = formats
 
+    def open(self) -> FakeDevice:
+        """What FakeDriver.open_device hands back for this device."""
+        return self
+
     def name(self) -> str:
         return self._name
 
@@ -69,6 +75,17 @@ class RefusingDevice(FakeDevice):
         raise self._error
 
 
+class UnopenableDevice(FakeDevice):
+    """Stands in for an installed MQT device that fails when it's opened, the way MQT reports it."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self._error = error
+
+    def open(self) -> FakeDevice:
+        raise self._error
+
+
 class FakeDriver:
     """Stands in for MQT's builtin_driver: the devices we give it, by id."""
 
@@ -81,7 +98,7 @@ class FakeDriver:
 
     def open_device(self, device_id: str) -> FakeDevice:
         self.opened.append(device_id)
-        return self._devices[device_id]
+        return self._devices[device_id].open()
 
 
 def qpu_with(driver: QDMIDriver) -> QDMIIntegration:
