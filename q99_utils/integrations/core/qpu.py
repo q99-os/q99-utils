@@ -25,6 +25,16 @@ class JobStatus(StrEnum):
     FAILED = "FAILED"
 
 
+class DeviceInfo(BaseModel):
+    """A quantum computer or simulator, and whether it can run jobs."""
+
+    id: str
+    name: str
+    num_qubits: int
+    # False for devices that only describe a chip: they can't run jobs.
+    runnable: bool
+
+
 class JobRef(BaseModel):
     """What you keep after submitting a job, to check on it or get its result later."""
 
@@ -52,6 +62,10 @@ class QPUIntegration(SourceIntegrationInterface):
     """
 
     @abstractmethod
+    async def get_device(self, device_id: str) -> DeviceInfo:
+        """What the device is, and whether it can run jobs."""
+
+    @abstractmethod
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
         """Send a program to a device. Returns right away, before the program runs."""
 
@@ -64,4 +78,4 @@ class QPUIntegration(SourceIntegrationInterface):
         """The measurements of a job whose status is DONE."""
 
 
-__all__ = ["JobRef", "JobResult", "JobStatus", "QPUIntegration"]
+__all__ = ["DeviceInfo", "JobRef", "JobResult", "JobStatus", "QPUIntegration"]
