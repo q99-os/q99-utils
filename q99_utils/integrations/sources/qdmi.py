@@ -7,7 +7,6 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from typing import Protocol
 
 from mqt.core import qdmi
@@ -26,8 +25,13 @@ class QDMIDevice(Protocol):
     def submit_job(self, program: str, program_format: qdmi.ProgramFormat, num_shots: int) -> qdmi.Job: ...
 
 
-# Takes a device id and returns that device, opened.
-DeviceOpener = Callable[[str], QDMIDevice]
+class QDMIDriver(Protocol):
+    """Finds and opens devices. MQT's ``qdmi.builtin_driver`` module is one."""
+
+    def registered_device_ids(self) -> list[str]: ...
+
+    def open_device(self, device_id: str) -> QDMIDevice: ...
+
 
 # How MQT reports a device's refusal: RuntimeError, except "invalid argument"
 # (ValueError) and "out of range" (IndexError).
@@ -41,26 +45,27 @@ class QDMIIntegration(QPUIntegration):
         source: SourceEnum,
         um_sdk: UserManagerSDK,
         context: IntegrationContext | None = None,
-        open_device: DeviceOpener = qdmi.builtin_driver.open_device,
+        driver: QDMIDriver = qdmi.builtin_driver,
     ) -> None:
-        """``open_device`` opens a device from its id. Tests pass a fake one.
+        """``driver`` finds and opens the devices. Tests pass a fake one.
 
-        The default opens only the device asked for. MQT also has
-        ``qdmi.open_device``, but that one starts every installed device, and the
-        Braket device then waits a long time looking for AWS credentials.
+        The default, MQT's ``builtin_driver``, opens only the device asked for.
+        MQT also has ``qdmi.open_device``, but that one starts every installed
+        device, and the Braket device then waits a long time looking for AWS
+        credentials.
         """
         super().__init__(source=source, um_sdk=um_sdk, context=context)
         # Live job handles, by device and vendor job id: two devices can hand
         # out the same job id. They don't survive a restart.
         self._jobs: dict[tuple[str, str], qdmi.Job] = {}
-        self._open_device = open_device
+        self._driver = driver
 
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
         """Send an OpenQASM 3 program. Returns right away, before the program runs."""
         # JobRef checks shots too, but only after the job has reached the device.
         if shots <= 0:
             raise ValueError(f"shots must be positive, got {shots}")
-        job = await asyncio.to_thread(_submit, self._open_device, device_id, program, shots)
+        job = await asyncio.to_thread(_submit, self._driver, device_id, program, shots)
         ref = JobRef(device_id=device_id, vendor_job_id=str(job.id), shots=shots)
         self._jobs[(ref.device_id, ref.vendor_job_id)] = job
         return ref
@@ -81,9 +86,9 @@ class QDMIIntegration(QPUIntegration):
             raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
 
 
-def _submit(open_device: DeviceOpener, device_id: str, program: str, shots: int) -> qdmi.Job:
+def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdmi.Job:
     try:
-        device = open_device(device_id)
+        device = driver.open_device(device_id)
     except _DEVICE_ERRORS as exc:
         raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {exc}") from exc
     try:
