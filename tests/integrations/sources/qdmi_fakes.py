@@ -15,6 +15,9 @@ class FakeJob:
         self.id = job_id
         self._counts = counts
 
+    def check(self) -> qdmi.Job.Status:
+        return qdmi.Job.Status.DONE
+
     def get_counts(self) -> dict[str, int]:
         return self._counts
 

@@ -19,6 +19,17 @@ from q99_utils.integrations.core.registry import register
 from q99_utils.um_sdk import UserManagerSDK
 
 
+class QDMIJob(Protocol):
+    """What the integration needs from a submitted job. MQT's jobs have it."""
+
+    @property
+    def id(self) -> str: ...
+
+    def check(self) -> qdmi.Job.Status: ...
+
+    def get_counts(self) -> dict[str, int]: ...
+
+
 class QDMIDevice(Protocol):
     """What the integration needs from an opened device. MQT's devices have it."""
 
@@ -28,7 +39,7 @@ class QDMIDevice(Protocol):
 
     def supported_program_formats(self) -> list[qdmi.ProgramFormat]: ...
 
-    def submit_job(self, program: str, program_format: qdmi.ProgramFormat, num_shots: int) -> qdmi.Job: ...
+    def submit_job(self, program: str, program_format: qdmi.ProgramFormat, num_shots: int) -> QDMIJob: ...
 
 
 class QDMIDriver(Protocol):
@@ -63,7 +74,7 @@ class QDMIIntegration(QPUIntegration):
         super().__init__(source=source, um_sdk=um_sdk, context=context)
         # Live job handles, by device and vendor job id: two devices can hand
         # out the same job id. They don't survive a restart.
-        self._jobs: dict[tuple[str, str], qdmi.Job] = {}
+        self._jobs: dict[tuple[str, str], QDMIJob] = {}
         self._driver = driver
 
     async def get_device(self, device_id: str) -> DeviceInfo:
@@ -88,7 +99,7 @@ class QDMIIntegration(QPUIntegration):
         counts = await asyncio.to_thread(self._job(job).get_counts)
         return JobResult(counts=dict(counts))
 
-    def _job(self, job: JobRef) -> qdmi.Job:
+    def _job(self, job: JobRef) -> QDMIJob:
         try:
             return self._jobs[(job.device_id, job.vendor_job_id)]
         except KeyError:
@@ -106,7 +117,7 @@ def _describe(driver: QDMIDriver, device_id: str) -> DeviceInfo:
     )
 
 
-def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdmi.Job:
+def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> QDMIJob:
     try:
         device = driver.open_device(device_id)
     except _DEVICE_ERRORS as exc:
