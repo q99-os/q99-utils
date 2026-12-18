@@ -7,6 +7,8 @@ import pytest
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
+from .qdmi_fakes import FakeDevice, FakeDriver, qpu_with
+
 SIMULATOR = "mqt.ddsim.default"
 
 
@@ -22,3 +24,11 @@ async def test_describe_one_device(qpu):
     assert device.name
     assert device.num_qubits > 0
     assert device.runnable
+
+
+async def test_a_device_that_does_not_take_openqasm_3_cannot_run_jobs():
+    qpu = qpu_with(FakeDriver({"chip.only": FakeDevice(formats=())}))
+
+    device = await qpu.get_device("chip.only")
+
+    assert not device.runnable
