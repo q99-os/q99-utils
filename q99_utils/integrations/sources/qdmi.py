@@ -106,8 +106,19 @@ class QDMIIntegration(QPUIntegration):
             raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
 
 
+def _open(driver: QDMIDriver, device_id: str) -> QDMIDevice:
+    """The opened device. ``ResourceNotFound`` if it isn't installed, ``IntegrationError`` if it won't open."""
+    # Checked against the installed devices, so we never have to read MQT's error text.
+    if device_id not in driver.registered_device_ids():
+        raise ResourceNotFound(f"No QDMI device {device_id!r}.")
+    try:
+        return driver.open_device(device_id)
+    except _DEVICE_ERRORS as exc:
+        raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {exc}") from exc
+
+
 def _describe(driver: QDMIDriver, device_id: str) -> DeviceInfo:
-    device = driver.open_device(device_id)
+    device = _open(driver, device_id)
     return DeviceInfo(
         id=device_id,
         name=device.name(),
@@ -118,10 +129,7 @@ def _describe(driver: QDMIDriver, device_id: str) -> DeviceInfo:
 
 
 def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> QDMIJob:
-    try:
-        device = driver.open_device(device_id)
-    except _DEVICE_ERRORS as exc:
-        raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {exc}") from exc
+    device = _open(driver, device_id)
     try:
         return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
     except _DEVICE_ERRORS as exc:

@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from q99_utils.enums import SourceEnum
+from q99_utils.integrations.core.exceptions import ResourceNotFound
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
 from .qdmi_fakes import FakeDevice, FakeDriver, qpu_with
@@ -32,3 +33,18 @@ async def test_a_device_that_does_not_take_openqasm_3_cannot_run_jobs():
     device = await qpu.get_device("chip.only")
 
     assert not device.runnable
+
+
+async def test_an_unknown_device_is_not_found(qpu):
+    with pytest.raises(ResourceNotFound, match="does.not.exist"):
+        await qpu.get_device("does.not.exist")
+
+
+async def test_an_unknown_device_is_never_opened():
+    driver = FakeDriver({"chip.only": FakeDevice(formats=())})
+    qpu = qpu_with(driver)
+
+    with pytest.raises(ResourceNotFound):
+        await qpu.get_device("does.not.exist")
+
+    assert driver.opened == []
