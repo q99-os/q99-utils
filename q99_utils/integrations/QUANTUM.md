@@ -1,0 +1,324 @@
+# Quantum computers in q99-utils
+
+This page explains how q99-utils sends programs to quantum computers and
+simulators: which pieces are involved, what happens when you run a job, which
+devices you can use, and what each error means.
+
+Read it before you change `core/qpu.py` or `sources/qdmi.py`, or when you upgrade
+MQT Core. The diagrams show up on GitHub; in VS Code, install a Mermaid preview
+extension to see them.
+
+---
+
+## The big picture
+
+A host (for example the engine) never talks to a quantum vendor directly. It
+talks to **one contract**, `QPUIntegration`, which is the same for every vendor.
+Behind it, one **adapter** per vendor does the translating.
+
+```mermaid
+flowchart TD
+    host["<b>Host</b><br/>the engine, or any service using q99-utils"]
+    contract["<b>core/qpu.py</b> · the contract<br/>QPUIntegration · DeviceInfo · JobRef · JobStatus · JobResult<br/><i>our own types, the same for every vendor</i>"]
+    adapter["<b>sources/qdmi.py</b> · the QDMI adapter<br/>QDMIIntegration<br/><i>the only code that knows MQT Core</i>"]
+    driver["<b>MQT Core's driver</b><br/>lists and opens devices<br/><i>handed in, not hard-coded</i>"]
+    ddsim["DDSIM<br/>free simulator"]
+    sc["mqt.sc.* chips<br/>descriptions only"]
+    later["Braket · IBM<br/><i>later tickets</i>"]
+
+    host --> contract
+    contract --> adapter
+    adapter --> driver
+    driver --> ddsim
+    driver --> sc
+    driver -.-> later
+```
+
+Why it's split like this:
+
+- **The host only knows our types.** It never sees anything from MQT. If we
+  change vendor, or add one that isn't reached through QDMI (IonQ, SCRUM-857),
+  the host doesn't change.
+- **Only `qdmi.py` knows MQT.** When MQT changes, that's the one file to fix.
+- **The driver is handed in, not hard-coded.** Almost always it's MQT's real
+  driver, in tests too. A test hands in a small stub only for the rare case
+  MQT can't create on demand (see [Tests](#tests)).
+
+### What the adapter needs from MQT
+
+`qdmi.py` describes, in two small Protocols, exactly what it uses from MQT's
+driver and devices. MQT's real objects already fit them. Jobs are MQT's own
+`qdmi.Job`.
+
+```mermaid
+classDiagram
+    class QDMIDriver {
+        registered_device_ids() list
+        open_device(id) QDMIDevice
+    }
+    class QDMIDevice {
+        name() str
+        qubits_num() int
+        supported_program_formats() list
+        submit_job(program, format, num_shots) Job
+    }
+    class Job {
+        <<MQT's qdmi.Job>>
+        id str
+        check() status
+        get_counts() dict
+    }
+    QDMIDriver --> QDMIDevice : opens
+    QDMIDevice --> Job : creates
+```
+
+One more detail: MQT's calls block while they work, so every call runs in a
+worker thread (`asyncio.to_thread`). The host's event loop never waits on MQT.
+
+---
+
+## Devices
+
+### Where the list comes from
+
+The list of devices is **not in our code**. MQT reports whichever devices are
+installed on the machine:
+
+- the ones that ship inside the `mqt-core` package;
+- plus any device package added to the `quantum` extra later, like
+  `amazon-braket-qdmi` (SCRUM-858) or `ibm-qdmi` (SCRUM-860). Installing one adds
+  its devices to the list, with no change to our code.
+
+### How listing works
+
+```mermaid
+sequenceDiagram
+    participant Host
+    participant Q as QDMIIntegration
+    participant MQT as MQT driver
+
+    Host->>Q: list_devices()
+    Q->>MQT: registered_device_ids()
+    MQT-->>Q: 6 ids (opens nothing, about 0.01 s)
+    loop for each id, one at a time
+        Q->>MQT: open_device(id)
+        alt it opens
+            MQT-->>Q: the device
+            Q->>Q: describe it: name, qubits, runnable?
+        else it won't open
+            MQT-->>Q: an error
+            Q->>Q: leave it out, log a WARNING
+        end
+    end
+    Q-->>Host: a list of DeviceInfo
+```
+
+Three choices here are deliberate:
+
+- **Devices are opened one at a time,** with MQT's `builtin_driver`. MQT also has
+  `qdmi.open_device`, but that starts *every* installed device at once, and the
+  Braket device then waits a long time looking for AWS credentials.
+- **Runnable** means "the device accepts OpenQASM 3". That's the only format our
+  `submit` sends, so it's the honest answer to "can I run my job here?".
+- **A device that won't open is left out of the list,** with a WARNING that
+  names it and says why. One broken device library must not hide all the
+  others. Asking for that device directly (`get_device`) still raises.
+
+### The devices today
+
+What `list_devices()` returns with mqt-core 4.2.1 (checked 2026-12-18):
+
+| Device id | Name | Qubits | Can run jobs? |
+|---|---|---|---|
+| `mqt.ddsim.default` | MQT Core DDSIM QDMI Device | 65535 | **yes** |
+| `mqt.sc.default` | MQT SC Default QDMI Device | 100 | no |
+| `mqt.sc.ibm.heron` | IBM Heron 156 | 156 | no |
+| `mqt.sc.ibm.nighthawk` | IBM Nighthawk 120 | 120 | no |
+| `mqt.sc.iqm.emerald` | IQM Emerald | 54 | no |
+| `mqt.sc.iqm.garnet` | IQM Garnet | 20 | no |
+
+- **DDSIM** is a free simulator that runs on our own machine. 65535 is the most
+  qubits it accepts, not the size of a real chip.
+- **The `mqt.sc.*` devices** describe real chips from IBM and IQM: their size and
+  wiring. They're useful for preparing a program for that chip, but they can't
+  run anything.
+
+The test `test_list_the_installed_devices` checks this exact
+list. If it fails after an upgrade, the list changed: update the test and this
+table together.
+
+`DeviceInfo` only has `id`, `name`, `num_qubits` and `runnable` for now. More
+details (native gates, how the qubits are wired, other program formats) will be
+added when a feature needs them.
+
+---
+
+## Running a job
+
+Quantum jobs can wait in a vendor's queue for minutes or hours. So sending a job
+and getting its result are separate steps: `submit` gives you a ticket (a
+`JobRef`) straight away, and you use that ticket later.
+
+```mermaid
+sequenceDiagram
+    participant Host
+    participant Q as QDMIIntegration
+    participant D as Device
+
+    Host->>Q: submit(device id, program, shots)
+    Q->>D: submit_job(program, OpenQASM 3, shots)
+    D-->>Q: a job
+    Q-->>Host: JobRef (device id + job id + shots)
+
+    loop until the job is DONE
+        Host->>Q: get_status(JobRef)
+        Q->>D: check()
+        D-->>Q: QUEUED / RUNNING / DONE ...
+        Q-->>Host: JobStatus
+    end
+
+    Host->>Q: get_result(JobRef)
+    Q->>D: get_counts()
+    D-->>Q: counts, e.g. 00 seen 51 times, 11 seen 49 times
+    Q-->>Host: JobResult
+```
+
+### The states a job goes through
+
+```mermaid
+stateDiagram-v2
+    [*] --> CREATED
+    CREATED --> SUBMITTED
+    SUBMITTED --> QUEUED
+    QUEUED --> RUNNING
+    RUNNING --> DONE
+    RUNNING --> FAILED
+    QUEUED --> CANCELED
+    RUNNING --> CANCELED
+    DONE --> [*]
+    FAILED --> [*]
+    CANCELED --> [*]
+```
+
+These are QDMI's own states. Another vendor's states would be translated into
+these, so the host always sees the same seven.
+
+### Things worth knowing about jobs
+
+- **A job is found by its device and its job id together.** Two devices can
+  hand out the same job id, so the id alone isn't enough.
+- **Results use Qiskit's bit order:** the rightmost character is qubit 0. For
+  example, flipping only qubit 0 gives `"01"`.
+- **Jobs live in memory only.** The integration remembers the jobs it submitted,
+  but a restart or a new instance forgets them. Finding jobs again after a
+  restart is SCRUM-853.
+
+---
+
+## Errors
+
+MQT's own errors never reach the host. Every failure becomes one of the
+library's errors from `core/exceptions.py`, and each one tells the host what to
+do next.
+
+| What happened | Error you get | Example message | What the host can do |
+|---|---|---|---|
+| The device id isn't installed | `ResourceNotFound` | No QDMI device 'does.not.exist'. | Stop asking for it; retrying won't help. |
+| The device is installed but won't open (for example Braket without credentials) | `IntegrationError` | QDMI device 'amazon.braket.sv1' could not be opened: … | Fix the device or its setup, then retry. |
+| The device refuses the job (for example a chip that can't run jobs) | `IntegrationError` | QDMI device 'mqt.sc.iqm.garnet' did not accept the job: Setting programs | Pick another device, or fix the program. |
+| `shots` is 0 or negative | `ValueError` | shots must be positive, got 0 | Fix the call. Nothing was sent to the device. |
+| A job this integration never submitted | `ResourceNotFound` | No job x on mqt.ddsim.default. | See the note below. |
+
+All of these come from the real MQT, and their tests use it, except "won't
+open": none of the bundled devices does that. Its test uses MQT's real driver
+plus one stub device that fails the way MQT does (checked on 2026-12-19 with a
+real broken device library).
+
+### How the integration decides which error to raise
+
+```mermaid
+flowchart TD
+    start(["submit or get_device"]) --> shots{"shots greater than 0?<br/><i>submit only</i>"}
+    shots -- no --> valueerror["ValueError<br/><i>the caller's mistake</i>"]
+    shots -- yes --> installed{"Is the device id<br/>in MQT's installed list?"}
+    installed -- no --> notfound["ResourceNotFound"]
+    installed -- yes --> opens{"Does the device open?"}
+    opens -- no --> notopened["IntegrationError<br/>could not be opened"]
+    opens -- yes --> accepts{"Does it accept the job?<br/><i>submit only</i>"}
+    accepts -- no --> refused["IntegrationError<br/>did not accept the job"]
+    accepts -- yes --> ok(["JobRef, or DeviceInfo"])
+```
+
+Why it works this way:
+
+- **We check the installed list before opening anything.** If we just tried to
+  open an unknown device, MQT would raise the same `RuntimeError` it raises for
+  a device that exists but is broken. The only difference would be the words in
+  the message, and MQT can change those words in any release. Checking the list
+  first means we never have to read MQT's error text.
+- **MQT reports failures as three kinds of Python error:** `RuntimeError` for
+  most, `ValueError` for "invalid argument" and `IndexError` for "out of range".
+  `_DEVICE_ERRORS` in `qdmi.py` catches exactly those three, and turns them into
+  an `IntegrationError` that names the device and keeps MQT's message.
+- **A wrong `shots` value is the caller's mistake,** so it's a plain
+  `ValueError`, and the check happens before anything reaches the device.
+- **A note on "unknown job":** today this only means "this object doesn't have it
+  in memory". The job might still be running at the vendor, so don't submit it
+  again. SCRUM-853 makes this clearer.
+
+---
+
+## Logging
+
+Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
+
+| When | Level | What the line says |
+|---|---|---|
+| A job is submitted | INFO | job id, device, shots. **Never the program**: it can be a customer's work |
+| A result is read | INFO | job id, device, number of outcomes |
+| Devices are listed | INFO | how many were found, how many can run jobs |
+| A device is left out of the list | WARNING | the device, why, and the traceback |
+| A status is checked | nothing | pollers check often |
+| Something fails and is raised | nothing | the host gets the error and decides what to log |
+
+---
+
+## Tests
+
+| File | What it covers |
+|---|---|
+| `tests/integrations/sources/test_qdmi.py` | Running jobs: submit, status, results, refusals, and their logging |
+| `tests/integrations/sources/test_qdmi_devices.py` | The device catalogue: describing, listing, unknown and broken devices, and their logging |
+
+- **The tests use the real MQT.** It runs offline, fast and for free, and its
+  bundled devices create almost every case for real: DDSIM runs jobs, and
+  `mqt.sc.iqm.garnet` refuses them. A test against the real thing also notices
+  when an MQT upgrade changes something we rely on.
+- **A stub only where MQT can't create the case,** written in the test file
+  that needs it:
+  - `DriverWithABrokenDevice`: MQT's real driver plus one installed device that
+    fails when it's opened. MQT can only add a real broken device before it's
+    first used.
+  - `DeviceThatNumbersEveryJobOne`: two devices that hand out the same job id.
+    DDSIM's ids are random.
+- **No fakes that imitate MQT.** An earlier version had them; they kept drifting
+  from what MQT really does, and needed tests of their own to stay honest. What
+  we assume about MQT itself is checked by the contract tests in SCRUM-854.
+
+---
+
+## Where this is going
+
+The quantum work is the epic **SCRUM-818**, split into ten tickets:
+
+| Ticket | What it adds |
+|---|---|
+| 851 | A Bell circuit runs on the simulator (the first end-to-end slice) |
+| 852 | The device catalogue (this page's "Devices" section) |
+| 853 | Failed and canceled jobs; finding a job again after a restart |
+| 854 | One bit order everywhere; tests that catch MQT upgrades |
+| 855 | Cost estimates before submitting |
+| 856 | Onboarding a quantum provider in the engine |
+| 857 | IonQ, reached directly |
+| 858–859 | Amazon Braket, and keeping AWS credentials apart |
+| 860 | IBM Quantum |
