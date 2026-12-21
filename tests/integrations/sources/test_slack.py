@@ -53,7 +53,7 @@ def integration() -> SlackIntegration:
 
 @pytest.fixture
 def credentials() -> OnboardingData:
-    return OnboardingData(source=SourceEnum.slack, api_key="xoxb-token")
+    return OnboardingData(source=SourceEnum.slack, api_key="xoxp-token")
 
 
 async def test_valid_token_is_accepted(monkeypatch, integration, credentials):
