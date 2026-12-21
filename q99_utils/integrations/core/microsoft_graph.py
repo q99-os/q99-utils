@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional
 
 import httpx
+from fastapi import status
 
 from q99_utils.integrations.core.exceptions import (
     AccessDenied,
@@ -64,7 +65,7 @@ async def request_graph_token(
         response = await client.post(
             TOKEN_URL_TEMPLATE.format(tenant_id=tenant_id), data=token_data
         )
-        if response.status_code >= 400 and _is_invalid_client(response):
+        if response.is_error and _is_invalid_client(response):
             raise AppCredentialExpired(APP_REJECTED_MESSAGE)
         response.raise_for_status()
         return response.json()
@@ -117,9 +118,9 @@ async def refresh_delegated_token(
         response = await client.post(
             TOKEN_URL_TEMPLATE.format(tenant_id=tenant_id or "common"), data=data
         )
-        if response.status_code >= 400 and _is_invalid_client(response):
+        if response.is_error and _is_invalid_client(response):
             raise AppCredentialExpired(APP_REJECTED_MESSAGE, source=source)
-        if response.status_code >= 400 and _is_invalid_grant(response):
+        if response.is_error and _is_invalid_grant(response):
             raise CredentialExpired(
                 "Microsoft no longer accepts this connection. Reconnect the integration "
                 "to grant access again.",
@@ -171,14 +172,15 @@ async def graph_request(
     async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.request(method, url, headers=headers, json=json)
 
-    if response.status_code == 404:
+    if response.status_code == status.HTTP_404_NOT_FOUND:
         raise ResourceNotFound(f"Microsoft Graph has no resource at {url}")
-    if response.status_code >= 400:
-        error = AccessDenied if response.status_code in (401, 403) else IntegrationError
+    if response.is_error:
+        denied = response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
+        error = AccessDenied if denied else IntegrationError
         raise error(
-            f"Microsoft Graph {method} failed with {response.status_code}: {response.text[:300]}"
+            f"Microsoft Graph {method} failed with {response.status_code}: {response.text}"
         )
-    if response.status_code == 204 or not response.content:
+    if response.status_code == status.HTTP_204_NO_CONTENT or not response.content:
         return {}
     return response.json()
 
@@ -311,11 +313,11 @@ class DelegatedGraphClient:
 
     def _read(self, response: httpx.Response, method: str, endpoint: str) -> Dict[str, Any]:
         """The one place that decides what a status code means for this client."""
-        if response.status_code == 401:
+        if response.status_code == status.HTTP_401_UNAUTHORIZED:
             raise DelegatedTokenExpired()
-        if response.status_code == 404:
+        if response.status_code == status.HTTP_404_NOT_FOUND:
             raise ResourceNotFound(f"Microsoft Graph {method} found no resource at {endpoint}")
-        if response.status_code == 202 or not response.content:
+        if response.status_code == status.HTTP_202_ACCEPTED or not response.content:
             return {}
         response.raise_for_status()
         return response.json()

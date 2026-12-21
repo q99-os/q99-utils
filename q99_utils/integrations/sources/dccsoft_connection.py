@@ -6,6 +6,7 @@ import asyncio
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
+from fastapi import status
 
 from q99_utils.integrations.core.exceptions import CredentialValidationError, IntegrationError
 from q99_utils.integrations.core.source import SourceIntegrationInterface
@@ -77,7 +78,7 @@ class DccsoftConnectionIntegration(SourceIntegrationInterface):
             f"{base_url}/api/auth/login",
             json={"username": credentials.username, "password": credentials.password},
         )
-        if response.status_code in (401, 403):
+        if response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
             raise CredentialValidationError(
                 f"{label} rejected the username or password.", source=source,
             )
@@ -138,11 +139,11 @@ class DccsoftConnectionIntegration(SourceIntegrationInterface):
                         headers={"Authorization": f"Bearer {token}"},
                     )
                     # the token lasts hours, so a long read may outlive it once
-                    if response.status_code == 401 and not logged_in_again:
+                    if response.status_code == status.HTTP_401_UNAUTHORIZED and not logged_in_again:
                         base_url, token = await self._authenticate(client, data, expired=token)
                         logged_in_again = True
                         continue
-                    if response.status_code in (401, 403):
+                    if response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
                         raise CredentialValidationError(
                             f"{label} denied access to view '{view}'.", source=source,
                         )

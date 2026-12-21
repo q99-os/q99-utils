@@ -11,6 +11,7 @@ from typing import Any, Literal, Mapping
 from urllib.parse import urlsplit
 
 import httpx
+from fastapi import status
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import CredentialValidationError, IntegrationError
@@ -101,7 +102,7 @@ class MiricoIntegration(SourceIntegrationInterface):
                 params=params,
                 headers={"Authorization": f"Bearer {key.strip()}", "Accept": "application/json"},
             )
-        if response.status_code in (401, 403):
+        if response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
             raise CredentialValidationError(
                 "Mirico rejected the API key or denied access to the requested data.",
                 source="mirico",

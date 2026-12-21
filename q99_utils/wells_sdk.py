@@ -121,9 +121,9 @@ class WellsSDK:
                 detail=f"Wells service unavailable: {exc}",
             )
 
-        if response.status_code >= 400:
+        if response.is_error:
             raise _as_error(response)
-        if response.status_code == 204 or not response.content:
+        if response.status_code == status.HTTP_204_NO_CONTENT or not response.content:
             return None
         return response.json()
 
