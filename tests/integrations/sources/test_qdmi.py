@@ -124,8 +124,8 @@ async def test_an_unknown_job_is_not_found(qpu):
         await qpu.get_status(stranger)
 
 
-async def test_an_unknown_device_is_an_integration_error(qpu):
-    with pytest.raises(IntegrationError, match="no.such.device"):
+async def test_submitting_to_an_unknown_device_is_not_found(qpu):
+    with pytest.raises(ResourceNotFound, match="no.such.device"):
         await qpu.submit("no.such.device", BELL, shots=10)
 
 
