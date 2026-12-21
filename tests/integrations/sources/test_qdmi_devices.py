@@ -37,6 +37,10 @@ class DriverWithABrokenDevice:
         return qdmi.builtin_driver.open_device(device_id)
 
 
+def our_log_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name.startswith("q99_utils")]
+
+
 @pytest.fixture
 def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
@@ -99,10 +103,28 @@ async def test_a_device_that_cannot_be_opened_is_left_out_of_the_list(qpu_with_a
     assert SIMULATOR in listed
 
 
+async def test_listing_is_logged(qpu, caplog):
+    with caplog.at_level(logging.INFO, logger="q99_utils"):
+        await qpu.list_devices()
+
+    [line] = our_log_lines(caplog)
+    assert line.levelno == logging.INFO
+    assert "6 QDMI devices, 1 can run jobs" in line.getMessage()
+
+
+async def test_a_device_left_out_of_the_list_is_a_warning(qpu_with_a_broken_device, caplog):
+    with caplog.at_level(logging.INFO, logger="q99_utils"):
+        await qpu_with_a_broken_device.list_devices()
+
+    [warning] = [line for line in our_log_lines(caplog) if line.levelno == logging.WARNING]
+    assert BROKEN in warning.getMessage()
+    assert "A fatal error" in warning.getMessage()
+
+
 @pytest.mark.parametrize("device_id", ["does.not.exist", BROKEN])
 async def test_describing_a_device_that_fails_logs_nothing(qpu_with_a_broken_device, caplog, device_id):
     # The host gets the error and decides what to log.
     with caplog.at_level(logging.DEBUG, logger="q99_utils"), pytest.raises(IntegrationError):
         await qpu_with_a_broken_device.get_device(device_id)
 
-    assert [record for record in caplog.records if record.name.startswith("q99_utils")] == []
+    assert our_log_lines(caplog) == []
