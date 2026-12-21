@@ -301,6 +301,9 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
     first used.
   - `DeviceThatNumbersEveryJobOne`: two devices that hand out the same job id.
     DDSIM's ids are random.
+  - `DeviceThatRefusesWith`: a device that refuses a job with `ValueError` or
+    `IndexError`. MQT raises those for "invalid argument" and "out of range",
+    but nothing our `submit` sends makes DDSIM do it.
 - **No fakes that imitate MQT.** An earlier version had them; they kept drifting
   from what MQT really does, and needed tests of their own to stay honest. What
   we assume about MQT itself is checked by the contract tests in SCRUM-854.
