@@ -1,8 +1,14 @@
-"""QDMI: quantum computers and simulators reached through MQT Core's QDMI driver."""
+"""QDMI: quantum computers and simulators reached through MQT Core's QDMI driver.
+
+The tests use the real MQT Core and the devices it ships with: the DDSIM
+simulator, which runs jobs, and the mqt.sc.* devices, which only describe a
+chip and refuse jobs. A stub stands in only where MQT can't create the case.
+"""
 
 import asyncio
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,9 +17,11 @@ from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import get_integration_class
-from q99_utils.integrations.sources.qdmi import DeviceOpener, QDMIIntegration
+from q99_utils.integrations.sources.qdmi import DeviceOpener, QDMIDevice, QDMIIntegration
 
 SIMULATOR = "mqt.ddsim.default"
+# Describes an IQM chip, but can't run jobs.
+CHIP_ONLY = "mqt.sc.iqm.garnet"
 
 BELL = """OPENQASM 3.0;
 include "stdgates.inc";
@@ -25,35 +33,22 @@ c = measure q;
 """
 
 
-class FakeJob:
-    """Stands in for MQT's qdmi.Job: an id and counts we choose."""
+class DeviceThatNumbersEveryJobOne:
+    """A stub: every job it takes gets id "1" and the counts given.
 
-    def __init__(self, job_id: str, counts: dict[str, int]) -> None:
-        self.id = job_id
+    DDSIM's job ids are random, so only a stub can make two devices hand out
+    the same id.
+    """
+
+    def __init__(self, counts: dict[str, int]) -> None:
         self._counts = counts
 
-    def get_counts(self) -> dict[str, int]:
-        return self._counts
+    def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
+        return SimpleNamespace(id="1", get_counts=lambda: self._counts)
 
 
-class FakeDevice:
-    """Stands in for an opened MQT device that accepts the job."""
-
-    def __init__(self, job: FakeJob) -> None:
-        self._job = job
-
-    def submit_job(self, program: str, program_format: object, num_shots: int) -> FakeJob:
-        return self._job
-
-
-class RefusingDevice:
-    """Stands in for an opened MQT device that refuses the job, the way MQT reports it."""
-
-    def __init__(self, error: Exception) -> None:
-        self._error = error
-
-    def submit_job(self, program: str, program_format: object, num_shots: int) -> FakeJob:
-        raise self._error
+def never_open(device_id: str) -> QDMIDevice:
+    raise AssertionError(f"{device_id} was opened")
 
 
 @pytest.fixture
@@ -62,7 +57,7 @@ def qpu():
 
 
 def qpu_opening(open_device: DeviceOpener) -> QDMIIntegration:
-    """An integration that opens devices with the given fake instead of MQT."""
+    """An integration that opens devices with the given function instead of MQT's."""
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), open_device=open_device)
 
 
@@ -106,13 +101,10 @@ async def test_a_bell_circuit_runs_on_the_simulator(qpu):
 
 
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
-    opened = []
-    qpu = qpu_opening(opened.append)
+    qpu = qpu_opening(never_open)
 
     with pytest.raises(ValueError):
         await qpu.submit(SIMULATOR, BELL, shots=0)
-
-    assert opened == []
 
 
 async def test_an_unknown_job_is_not_found(qpu):
@@ -129,39 +121,28 @@ async def test_an_unknown_device_is_an_integration_error(qpu):
 
 async def test_two_devices_can_use_the_same_job_id():
     devices = {
-        "device.a": FakeDevice(FakeJob("7", {"00": 10})),
-        "device.b": FakeDevice(FakeJob("7", {"11": 10})),
+        "device.a": DeviceThatNumbersEveryJobOne({"00": 10}),
+        "device.b": DeviceThatNumbersEveryJobOne({"11": 10}),
     }
-    qpu = qpu_opening(lambda device_id: devices[device_id])
+    qpu = qpu_opening(devices.__getitem__)
 
     on_a = await qpu.submit("device.a", BELL, shots=10)
     on_b = await qpu.submit("device.b", BELL, shots=10)
 
+    assert on_a.vendor_job_id == on_b.vendor_job_id
     assert (await qpu.get_result(on_a)).counts == {"00": 10}
     assert (await qpu.get_result(on_b)).counts == {"11": 10}
 
 
-async def test_a_job_asked_for_on_another_device_is_not_found():
-    qpu = qpu_opening(lambda device_id: FakeDevice(FakeJob("7", {"00": 10})))
-    job = await qpu.submit("device.a", BELL, shots=10)
+async def test_a_job_asked_for_on_another_device_is_not_found(qpu):
+    job = await qpu.submit(SIMULATOR, BELL, shots=10)
 
-    on_another_device = job.model_copy(update={"device_id": "device.b"})
+    on_another_device = job.model_copy(update={"device_id": CHIP_ONLY})
 
     with pytest.raises(ResourceNotFound):
         await qpu.get_status(on_another_device)
 
 
-@pytest.mark.parametrize(
-    "refusal",
-    [
-        RuntimeError("Submitting job: Permission denied."),
-        ValueError("Submitting job: Invalid argument."),
-    ],
-)
-async def test_a_device_that_refuses_the_job_is_an_integration_error(refusal):
-    qpu = qpu_opening(lambda device_id: RefusingDevice(refusal))
-
-    with pytest.raises(IntegrationError, match=str(refusal)) as refused:
-        await qpu.submit(SIMULATOR, BELL, shots=10)
-
-    assert SIMULATOR in str(refused.value)
+async def test_a_device_that_refuses_the_job_is_an_integration_error(qpu):
+    with pytest.raises(IntegrationError, match=CHIP_ONLY):
+        await qpu.submit(CHIP_ONLY, BELL, shots=10)
