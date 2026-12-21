@@ -16,8 +16,7 @@ from q99_utils.integrations.sources.qdmi import QDMIIntegration
 SIMULATOR = "mqt.ddsim.default"
 # Describes an IQM chip, but can't run jobs.
 CHIP_ONLY = "mqt.sc.iqm.garnet"
-
-
+# Installed, but fails when it's opened. Only DriverWithABrokenDevice has it.
 BROKEN = "q99.broken"
 
 
