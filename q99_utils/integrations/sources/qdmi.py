@@ -15,13 +15,17 @@ from mqt.core import qdmi
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.context import IntegrationContext
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
-from q99_utils.integrations.core.qpu import JobRef, JobResult, JobStatus, QPUIntegration
+from q99_utils.integrations.core.qpu import DeviceInfo, JobRef, JobResult, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import register
 from q99_utils.um_sdk import UserManagerSDK
 
 
 class QDMIDevice(Protocol):
     """What the integration needs from an opened device. MQT's devices have it."""
+
+    def name(self) -> str: ...
+
+    def qubits_num(self) -> int: ...
 
     def submit_job(self, program: str, program_format: qdmi.ProgramFormat, num_shots: int) -> qdmi.Job: ...
 
@@ -55,6 +59,9 @@ class QDMIIntegration(QPUIntegration):
         self._jobs: dict[tuple[str, str], qdmi.Job] = {}
         self._open_device = open_device
 
+    async def get_device(self, device_id: str) -> DeviceInfo:
+        return await asyncio.to_thread(_describe, self._open_device, device_id)
+
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
         """Send an OpenQASM 3 program. Returns right away, before the program runs."""
         # JobRef checks shots too, but only after the job has reached the device.
@@ -79,6 +86,11 @@ class QDMIIntegration(QPUIntegration):
             return self._jobs[(job.device_id, job.vendor_job_id)]
         except KeyError:
             raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
+
+
+def _describe(open_device: DeviceOpener, device_id: str) -> DeviceInfo:
+    device = open_device(device_id)
+    return DeviceInfo(id=device_id, name=device.name(), num_qubits=device.qubits_num(), runnable=True)
 
 
 def _submit(open_device: DeviceOpener, device_id: str, program: str, shots: int) -> qdmi.Job:
