@@ -6,6 +6,7 @@ from q99_utils.models.exports import UMExport
 from q99_utils.models.onboarding import OnboardingData
 from q99_utils.models.permissions import MAILBOX_FILES_PERMISSION, PermissionTokens
 from q99_utils.models.reports import UMReport, UMReportSection
+from q99_utils.models.routines import Notify, OnFailure
 from q99_utils.models.scheduling import UMCrontab, UMTaskSchedule
 from q99_utils.models.telemetry import (
     TraceGroupStatus,
@@ -32,6 +33,8 @@ __all__ = [
     "UMExport",
     "UMReport",
     "UMReportSection",
+    "Notify",
+    "OnFailure",
     "UMCrontab",
     "UMTaskSchedule",
 ]

@@ -7,7 +7,7 @@ import httpx
 from q99_utils.environment import SHARED_SSL_CONTEXT, USER_MANAGER_URL
 from q99_utils.models import (
     OnboardingData, UMMessage, UMTrace, UMTraceGroup, UMExport, UMCrontab, UMTaskSchedule,
-    UMReport, UMReportSection,
+    UMReport, UMReportSection, Notify,
 )
 
 class UserManagerSDK:
@@ -280,6 +280,63 @@ class UserManagerSDK:
     async def delete_memory(self, memory_id: str):
         url = f"{USER_MANAGER_URL}/v1/memories/{memory_id}/"
         return await self._request(method="DELETE", url=url)
+
+    async def list_routines(self):
+        """The caller's routines and the ones shared with them, with what the caller holds of each."""
+        return await self._request(method="GET", url=f"{USER_MANAGER_URL}/v1/routines/")
+
+    async def create_routine(self, routine: dict):
+        """Writes a routine for the caller and approves it, which turns it on."""
+        return await self._request(method="POST", url=f"{USER_MANAGER_URL}/v1/routines/", json=routine)
+
+    async def update_routine(self, routine_id: str, changes: dict):
+        """Changes one of the caller's routines; that is their approval of it as it now reads."""
+        return await self._request(method="PATCH", url=f"{USER_MANAGER_URL}/v1/routines/{routine_id}/", json=changes)
+
+    async def approve_routine(self, routine_id: str, approval: str, notify: Notify = Notify.FAILED):
+        """The caller approves a routine shared with them, or their own again, and it turns on; `approval` is the
+        routine's fingerprint as it was shown to them (UM refuses one changed since), `notify` what of its runs reaches
+        them as a notification."""
+        url = f"{USER_MANAGER_URL}/v1/routines/{routine_id}/approve/"
+        return await self._request(method="POST", url=url, json={"approval": approval, "notify": notify})
+
+    async def check_routine(self, rule: str, timezone: str, routine_id: Optional[str] = None):
+        """Whether UM would take this schedule: `problem`, or None and the next three runs in `coming`. With the id
+        of the caller's routine whose schedule it keeps, counted from where that routine's is."""
+        url = f"{USER_MANAGER_URL}/v1/routines/check/"
+        payload = {"rule": rule, "timezone": timezone}
+        if routine_id:
+            payload["routine_id"] = routine_id
+        return await self._request(method="POST", url=url, json=payload)
+
+    async def switch_routine(self, routine_id: str, on: bool):
+        """Turns one of the caller's routines, or one shared with them, on or off for them."""
+        url = f"{USER_MANAGER_URL}/v1/routines/{routine_id}/switch/"
+        return await self._request(method="POST", url=url, json={"on": on})
+
+    async def delete_routine(self, routine_id: str):
+        """Deletes one of the caller's own routines, for everyone it's shared with too."""
+        return await self._request(method="DELETE", url=f"{USER_MANAGER_URL}/v1/routines/{routine_id}/")
+
+    async def get_routine_run(self, run_id: str):
+        """A running run of the caller's, with what it has to do."""
+        return await self._request(method="GET", url=f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/")
+
+    async def start_routine_run(self, run_id: str, attempt: int, conversation_id: str, trace_group: str):
+        """Keeps where a running run works as soon as it starts: its conversation and its trace group."""
+        url = f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/started/"
+        payload = {"attempt": attempt, "conversation_id": conversation_id, "trace_group": trace_group}
+        return await self._request(method="POST", url=url, json=payload)
+
+    async def beat_routine_run(self, run_id: str, attempt: int):
+        """Tells that a started attempt still works; refused with 409 once it is over or has run its longest."""
+        url = f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/beat/"
+        return await self._request(method="POST", url=url, json={"attempt": attempt})
+
+    async def report_routine_run(self, run_id: str, report: dict):
+        """How a running run of the caller's ended."""
+        url = f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/report/"
+        return await self._request(method="POST", url=url, json=report)
 
     async def fetch_idp_role(self, email: str):
         url = f"{USER_MANAGER_URL}/v1/invitation/fetch-idp-role/"
