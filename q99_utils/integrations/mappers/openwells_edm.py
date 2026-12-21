@@ -1,12 +1,82 @@
 from typing import Any
 
-from q99_utils.integrations.mappers.openwells_base import OpenWellsAgentMapper
-from q99_utils.logger import get_logger
-
-logger = get_logger(__name__)
+from q99_utils.integrations.mappers.openwells_base import OpenWellsAgentMapper, SurveyPhase
 
 # A station deeper than this (20 km, in feet) is a typing error, not a well.
 _MAX_STATION_MD_FT = 65_000
+
+# SQL Server takes at most 2,100 parameters in one query.
+_WELLS_PER_QUERY = 1_000
+
+_CURRENT_SURVEYS = """
+    WITH ranked AS (
+        SELECT
+            h.well_id,
+            h.def_survey_header_id,
+            h.phase,
+            ROW_NUMBER() OVER (
+                PARTITION BY h.well_id, h.phase
+                ORDER BY
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM CD_DEFINITIVE_SURVEY_STATION o
+                        WHERE o.def_survey_header_id = h.def_survey_header_id
+                          AND o.offset_north IS NOT NULL
+                    ) THEN 0 ELSE 1 END,
+                    h.update_date DESC,
+                    CASE WHEN (
+                        SELECT MAX(d.md) FROM CD_DEFINITIVE_SURVEY_STATION d
+                        WHERE d.def_survey_header_id = h.def_survey_header_id
+                    ) IS NULL THEN 1 ELSE 0 END,
+                    (
+                        SELECT MAX(d.md) FROM CD_DEFINITIVE_SURVEY_STATION d
+                        WHERE d.def_survey_header_id = h.def_survey_header_id
+                    ) DESC,
+                    h.def_survey_header_id
+            ) AS rn
+        FROM CD_DEFINITIVE_SURVEY_HEADER h
+        WHERE
+            {scope}
+            AND EXISTS (
+                SELECT 1 FROM CD_DEFINITIVE_SURVEY_STATION s
+                WHERE s.def_survey_header_id = h.def_survey_header_id
+            )
+    )
+    SELECT
+        r.well_id,
+        r.phase,
+        dss.def_survey_header_id,
+        dss.sequence_no,
+        dss.md,
+        dss.tvd,
+        dss.inclination,
+        dss.azimuth,
+        dss.dogleg_severity,
+        dss.offset_north,
+        dss.offset_east
+    FROM CD_DEFINITIVE_SURVEY_STATION dss
+    INNER JOIN ranked r
+        ON r.def_survey_header_id = dss.def_survey_header_id
+        AND r.rn = 1
+    ORDER BY r.well_id ASC, r.phase ASC, dss.sequence_no ASC
+"""
+
+# Measured runs only: a run with a survey tool. Plan imports and designs carry none.
+_MEASURED_RUNS = """
+    SELECT
+        h.well_id,
+        h.survey_header_id,
+        h.header_date,
+        s.md,
+        s.tvd,
+        s.inclination,
+        s.azimuth,
+        s.dogleg_severity,
+        s.offset_north,
+        s.offset_east
+    FROM CD_SURVEY_HEADER h
+    INNER JOIN CD_SURVEY_STATION s ON s.survey_header_id = h.survey_header_id
+    WHERE {scope} AND h.survey_tool_id IS NOT NULL
+"""
 
 
 def stitch_measured_runs(stations: list[dict]) -> list[dict]:
@@ -38,7 +108,7 @@ def stitch_measured_runs(stations: list[dict]) -> list[dict]:
     path = sorted((s for s, azimuth in kept if azimuth or deepest is None or s["md"] <= deepest), key=lambda s: s["md"])
     return [
         {
-            "phase": "ACTUAL",
+            "phase": SurveyPhase.actual.value,
             "def_survey_header_id": None,
             "sequence_no": n,
             "md": s["md"],
@@ -177,89 +247,43 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
         sql = "SELECT event_id, event_code FROM DM_EVENT WHERE well_id = ?"
         return await self._driver.query(sql=self._compile(sql), params=(well_id,))
 
-    async def fetch_surveys(self, well_id: str) -> list[dict]:
-        """Survey stations, tagged by the ``phase`` of their pass.
+    async def fetch_surveys(self, well_ids: list[str], phase: SurveyPhase | None = None) -> dict[str, list[dict]]:
+        """Each well's survey stations, keyed by well and tagged by the ``phase`` of their pass; only that
+        phase's when one is given. Wells without any are left out. Two queries per thousand wells.
 
-        One header per phase — each is a full path, so pooling them interleaves
-        into a sawtooth. The current one wins: stations carrying ``offset_north``
-        first, then most recently updated, then the deepest path, then the id, so
-        two headers saved together always resolve the same way. Ordered by the
-        survey's own ``sequence_no``, so a sidetrack keeps its running order.
+        One header per phase — each is a full path, so pooling them interleaves into a sawtooth. The current
+        one wins (:data:`_CURRENT_SURVEYS`). Ordered by the survey's own ``sequence_no``, so a sidetrack keeps
+        its running order.
 
-        A well whose ACTUAL definitive was never compiled still has its measured
-        runs: its drilled pass is stitched from them (:func:`stitch_measured_runs`).
-        A plan never stands in for it.
+        A well whose ACTUAL definitive was never compiled still has its measured runs: its drilled pass is
+        stitched from them (:func:`stitch_measured_runs`). A plan never stands in for it.
         """
-        sql = """
-            WITH ranked AS (
-                SELECT
-                    h.def_survey_header_id,
-                    h.phase,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY h.phase
-                        ORDER BY
-                            CASE WHEN EXISTS (
-                                SELECT 1 FROM CD_DEFINITIVE_SURVEY_STATION o
-                                WHERE o.def_survey_header_id = h.def_survey_header_id
-                                  AND o.offset_north IS NOT NULL
-                            ) THEN 0 ELSE 1 END,
-                            h.update_date DESC,
-                            CASE WHEN (
-                                SELECT MAX(d.md) FROM CD_DEFINITIVE_SURVEY_STATION d
-                                WHERE d.def_survey_header_id = h.def_survey_header_id
-                            ) IS NULL THEN 1 ELSE 0 END,
-                            (
-                                SELECT MAX(d.md) FROM CD_DEFINITIVE_SURVEY_STATION d
-                                WHERE d.def_survey_header_id = h.def_survey_header_id
-                            ) DESC,
-                            h.def_survey_header_id
-                    ) AS rn
-                FROM CD_DEFINITIVE_SURVEY_HEADER h
-                WHERE
-                    h.well_id = ?
-                    AND EXISTS (
-                        SELECT 1 FROM CD_DEFINITIVE_SURVEY_STATION s
-                        WHERE s.def_survey_header_id = h.def_survey_header_id
-                    )
-            )
-            SELECT
-                r.phase,
-                dss.def_survey_header_id,
-                dss.sequence_no,
-                dss.md,
-                dss.tvd,
-                dss.inclination,
-                dss.azimuth,
-                dss.dogleg_severity,
-                dss.offset_north,
-                dss.offset_east
-            FROM CD_DEFINITIVE_SURVEY_STATION dss
-            INNER JOIN ranked r
-                ON r.def_survey_header_id = dss.def_survey_header_id
-                AND r.rn = 1
-            ORDER BY r.phase ASC, dss.sequence_no ASC
-        """
-        rows = await self._driver.query(sql=self._compile(sql), params=(well_id,))
-        if any(r["phase"] == "ACTUAL" for r in rows):
-            return rows
-        # Measured runs only: a run with a survey tool. Plan imports and designs carry none.
-        runs_sql = """
-            SELECT
-                h.survey_header_id,
-                h.header_date,
-                s.md,
-                s.tvd,
-                s.inclination,
-                s.azimuth,
-                s.dogleg_severity,
-                s.offset_north,
-                s.offset_east
-            FROM CD_SURVEY_HEADER h
-            INNER JOIN CD_SURVEY_STATION s ON s.survey_header_id = h.survey_header_id
-            WHERE h.well_id = ? AND h.survey_tool_id IS NOT NULL
-        """
-        runs = await self._driver.query(sql=self._compile(runs_sql), params=(well_id,))
-        return rows + stitch_measured_runs(runs)
+        well_ids = list(dict.fromkeys(well_ids))
+        surveys: dict[str, list[dict]] = {}
+        for start in range(0, len(well_ids), _WELLS_PER_QUERY):
+            chunk = well_ids[start:start + _WELLS_PER_QUERY]
+            scope = f"h.well_id IN ({', '.join(['?'] * len(chunk))})"
+            params: tuple = tuple(chunk)
+            if phase is not None:
+                scope += " AND h.phase = ?"
+                params += (phase.value,)
+            drilled = set()
+            for row in await self._driver.query(sql=self._compile(_CURRENT_SURVEYS.format(scope=scope)), params=params):
+                surveys.setdefault(row["well_id"], []).append({key: value for key, value in row.items() if key != "well_id"})
+                if row["phase"] == SurveyPhase.actual:
+                    drilled.add(row["well_id"])
+            uncompiled = [well_id for well_id in chunk if well_id not in drilled]
+            if phase not in (None, SurveyPhase.actual) or not uncompiled:
+                continue
+            runs_sql = _MEASURED_RUNS.format(scope=f"h.well_id IN ({', '.join(['?'] * len(uncompiled))})")
+            runs: dict[str, list[dict]] = {}
+            for row in await self._driver.query(sql=self._compile(runs_sql), params=tuple(uncompiled)):
+                runs.setdefault(row["well_id"], []).append(row)
+            for well_id, stations in runs.items():
+                stitched = stitch_measured_runs(stations)
+                if stitched:
+                    surveys.setdefault(well_id, []).extend(stitched)
+        return surveys
 
     async def fetch_depth_offset(self, well_id: str) -> float:
         """How much to add to a logged depth before converting it. Coalesced to
@@ -1196,7 +1220,12 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
     async def fetch_wells(self) -> list[dict]:
         """Every named well in the tenant. The name is trimmed, blank counts as
         missing, and the common name wins over the legal one; wells with
-        neither are dropped: there is nothing to show or search for."""
+        neither are dropped: there is nothing to show or search for.
+
+        Where the wellhead stands comes as EDM files it, in feet: ``coord_type``
+        (0 slot, 1 local, 2 map, 3 latitude/longitude) says what ``geo_offset_east``
+        and ``geo_offset_north`` hold, and ``slot_ew`` / ``slot_ns`` are the well's
+        slot offset from its site's map coordinates (:meth:`fetch_sites`)."""
         sql = """
             SELECT
                 well_id,
@@ -1212,7 +1241,12 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
                 loc_county,
                 target_formation,
                 spud_date,
-                water_depth
+                water_depth,
+                coord_type,
+                geo_offset_east,
+                geo_offset_north,
+                slot_ew,
+                slot_ns
             FROM CD_WELL_SOURCE
             WHERE COALESCE(
                 NULLIF(LTRIM(RTRIM(well_common_name)), ''),
@@ -1244,7 +1278,8 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
 
     async def fetch_sites(self, site_ids: list[str] | None = None) -> list[dict]:
         """The sites wells stand on, a pad shared by the wells drilled from it or
-        a single well's location; every site when no ids are given."""
+        a single well's location; every site when no ids are given. With each, its
+        map coordinates in feet, in a projection EDM's own setting can't be trusted for."""
         where, params = "", ()
         if site_ids is not None:
             if not site_ids:
@@ -1252,7 +1287,7 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
             where = f"WHERE site_id IN ({', '.join(['?'] * len(site_ids))})"
             params = tuple(site_ids)
         sql = f"""
-            SELECT site_id, site_name
+            SELECT site_id, site_name, geo_map_easting, geo_map_northing
             FROM CD_SITE_SOURCE
             {where}
         """

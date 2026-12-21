@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
+from fastapi import status
 
 from q99_utils.integrations.core.exceptions import CredentialValidationError, IntegrationError
 from q99_utils.integrations.core.source import SourceIntegrationInterface
@@ -57,6 +59,11 @@ def api_base_url(value: str | None, source: str) -> str:
 
 
 class DccsoftConnectionIntegration(SourceIntegrationInterface):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._auth: tuple[str, str] | None = None
+        self._auth_lock = asyncio.Lock()
+
     async def _login(self, client: httpx.AsyncClient, credentials: OnboardingData) -> tuple[str, str]:
         """(base URL, bearer token). Raises httpx errors or ValueError on anything but a rejected login."""
         source = str(self.source)
@@ -71,7 +78,7 @@ class DccsoftConnectionIntegration(SourceIntegrationInterface):
             f"{base_url}/api/auth/login",
             json={"username": credentials.username, "password": credentials.password},
         )
-        if response.status_code in (401, 403):
+        if response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
             raise CredentialValidationError(
                 f"{label} rejected the username or password.", source=source,
             )
@@ -95,31 +102,48 @@ class DccsoftConnectionIntegration(SourceIntegrationInterface):
                 source=str(self.source),
             ) from None
 
+    async def _authenticate(
+        self, client: httpx.AsyncClient, data: OnboardingData | None, expired: str | None = None,
+    ) -> tuple[str, str]:
+        """(base URL, token). Reads with the stored credential share one login per instance, renewed
+        only when the token that failed is still the current one."""
+        if data is not None:
+            return await self._login(client, data)
+        async with self._auth_lock:
+            if self._auth is None or self._auth[1] == expired:
+                self._auth = await self._login(client, await self.get_credentials())
+            return self._auth
+
     async def read_view(
-        self, view: str, data: OnboardingData | None = None, *, page_size: int = PAGE_SIZE,
+        self,
+        view: str,
+        data: OnboardingData | None = None,
+        *,
+        filters: dict[str, str | int] | None = None,
+        page_size: int = PAGE_SIZE,
     ) -> list[dict]:
-        """Every row of one view. The API filters nothing, so this is always the whole view."""
-        credentials = data if data is not None else await self.get_credentials()
+        """Rows of one view, optionally filtered by column equality. Pages are 1-based."""
         source = str(self.source)
         label = source.capitalize()
         rows: list[dict] = []
         try:
             async with httpx.AsyncClient(timeout=READ_TIMEOUT) as client:
-                base_url, token = await self._login(client, credentials)
+                base_url, token = await self._authenticate(client, data)
                 logged_in_again = False
-                page = 0
-                while page < MAX_PAGES:
+                # pages count from 1: page 0 is served as page 1 again
+                page = 1
+                while page <= MAX_PAGES:
                     response = await client.get(
                         f"{base_url}/api/vistas/{quote(view, safe='')}/pagina",
-                        params={"page": page, "size": page_size},
+                        params={**(filters or {}), "page": page, "size": page_size},
                         headers={"Authorization": f"Bearer {token}"},
                     )
                     # the token lasts hours, so a long read may outlive it once
-                    if response.status_code == 401 and not logged_in_again:
-                        _, token = await self._login(client, credentials)
+                    if response.status_code == status.HTTP_401_UNAUTHORIZED and not logged_in_again:
+                        base_url, token = await self._authenticate(client, data, expired=token)
                         logged_in_again = True
                         continue
-                    if response.status_code in (401, 403):
+                    if response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
                         raise CredentialValidationError(
                             f"{label} denied access to view '{view}'.", source=source,
                         )
