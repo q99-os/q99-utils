@@ -121,7 +121,14 @@ def _describe(driver: QDMIDriver, device_id: str) -> DeviceInfo:
 
 
 def _describe_all(driver: QDMIDriver) -> list[DeviceInfo]:
-    return [_describe(driver, device_id) for device_id in driver.registered_device_ids()]
+    devices = []
+    for device_id in driver.registered_device_ids():
+        try:
+            devices.append(_describe(driver, device_id))
+        except IntegrationError:
+            # One broken device mustn't hide the others.
+            continue
+    return devices
 
 
 def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdmi.Job:
