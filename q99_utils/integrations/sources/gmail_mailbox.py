@@ -73,7 +73,7 @@ class GmailMailboxIntegration(MailboxIntegration):
                 "Google no longer accepts the mailbox connection. Reconnect the mailbox.",
                 source=str(self.source),
             )
-        raise IntegrationError(f"Google token refresh failed with {response.status_code}: {response.text[:300]}")
+        raise IntegrationError(f"Google token refresh failed with {response.status_code}: {response.text}")
 
     # Push notifications
 
@@ -170,7 +170,7 @@ class GmailMailboxIntegration(MailboxIntegration):
         if response.status_code == status.HTTP_404_NOT_FOUND:
             raise ResourceNotFound(f"Gmail has no resource at {url}")
         if response.is_error:
-            raise IntegrationError(f"Gmail {method} {url} failed with {response.status_code}: {response.text[:300]}")
+            raise IntegrationError(f"Gmail {method} {url} failed with {response.status_code}: {response.text}")
         return response.json() if response.content else {}
 
 

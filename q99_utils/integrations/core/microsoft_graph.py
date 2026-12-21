@@ -178,7 +178,7 @@ async def graph_request(
         denied = response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
         error = AccessDenied if denied else IntegrationError
         raise error(
-            f"Microsoft Graph {method} failed with {response.status_code}: {response.text[:300]}"
+            f"Microsoft Graph {method} failed with {response.status_code}: {response.text}"
         )
     if response.status_code == status.HTTP_204_NO_CONTENT or not response.content:
         return {}
