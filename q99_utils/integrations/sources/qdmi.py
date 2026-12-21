@@ -65,6 +65,10 @@ class QDMIIntegration(QPUIntegration):
         self._jobs: dict[tuple[str, str], qdmi.Job] = {}
         self._driver = driver
 
+    async def list_devices(self) -> list[DeviceInfo]:
+        """Opens every installed device, one at a time, to describe it."""
+        return await asyncio.to_thread(_describe_all, self._driver)
+
     async def get_device(self, device_id: str) -> DeviceInfo:
         return await asyncio.to_thread(_describe, self._driver, device_id)
 
@@ -114,6 +118,10 @@ def _describe(driver: QDMIDriver, device_id: str) -> DeviceInfo:
         # Our submit always sends OpenQASM 3.
         runnable=qdmi.ProgramFormat.QASM3 in device.supported_program_formats(),
     )
+
+
+def _describe_all(driver: QDMIDriver) -> list[DeviceInfo]:
+    return [_describe(driver, device_id) for device_id in driver.registered_device_ids()]
 
 
 def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdmi.Job:

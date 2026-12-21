@@ -73,3 +73,19 @@ async def test_an_installed_device_that_cannot_be_opened_is_an_integration_error
 
     # It's installed, so retrying after a fix may work: not "not found".
     assert not isinstance(failure.value, ResourceNotFound)
+
+
+async def test_list_the_installed_devices(qpu):
+    # The devices that ship inside mqt-core 4.2.1. An MQT upgrade, or installing
+    # another device package (Braket, IBM), changes this list: update it and
+    # the table in q99_utils/integrations/QUANTUM.md together.
+    runnable_by_id = {device.id: device.runnable for device in await qpu.list_devices()}
+
+    assert runnable_by_id == {
+        "mqt.ddsim.default": True,
+        "mqt.sc.default": False,
+        "mqt.sc.ibm.heron": False,
+        "mqt.sc.ibm.nighthawk": False,
+        "mqt.sc.iqm.emerald": False,
+        "mqt.sc.iqm.garnet": False,
+    }
