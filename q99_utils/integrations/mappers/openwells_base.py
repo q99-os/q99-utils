@@ -1,5 +1,13 @@
 from abc import ABC, abstractmethod
+from enum import StrEnum
 from typing import Any
+
+
+class SurveyPhase(StrEnum):
+    """The pass a survey belongs to: the hole drilled, the design of record, or a design that stands in for one."""
+    actual = "ACTUAL"
+    plan = "PLAN"
+    prototype = "PROTOTYPE"
 
 
 class OpenWellsAgentMapper(ABC):
@@ -26,7 +34,7 @@ class OpenWellsAgentMapper(ABC):
     async def fetch_events(self, well_id: str) -> list[dict]: ...
 
     @abstractmethod
-    async def fetch_surveys(self, well_id: str) -> list[dict]: ...
+    async def fetch_surveys(self, well_ids: list[str], phase: SurveyPhase | None = None) -> dict[str, list[dict]]: ...
 
     @abstractmethod
     async def fetch_depth_offset(self, well_id: str) -> float: ...
@@ -42,6 +50,9 @@ class OpenWellsAgentMapper(ABC):
 
     @abstractmethod
     async def fetch_casing_runs(self, well_id: str) -> list[dict]: ...
+
+    @abstractmethod
+    async def fetch_report_day_phases(self, well_id: str) -> list[dict]: ...
 
     @abstractmethod
     async def fetch_pipe_tally(self, well_id: str) -> list[dict]: ...
