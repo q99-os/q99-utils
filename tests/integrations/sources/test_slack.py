@@ -123,6 +123,43 @@ async def test_user_oauth_uses_basic_auth_and_checks_slack_ok(monkeypatch):
     assert "client_secret" not in observed["data"]
 
 
+async def test_user_pkce_exchange_sends_verifier_without_client_secret(monkeypatch):
+    observed = {}
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, **kwargs):
+            observed.update(kwargs)
+            return httpx.Response(
+                200, json={"ok": True, "access_token": "xoxp-test"},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    await request_slack_user_token(
+        client_id="id", client_secret="secret", code="single-use-code",
+        code_verifier="verifier", redirect_uri="http://localhost/callback",
+    )
+    assert observed["auth"] is None
+    assert observed["data"]["client_id"] == "id"
+    assert observed["data"]["code_verifier"] == "verifier"
+    assert "client_secret" not in observed["data"]
+
+    with pytest.raises(ValueError, match="PKCE is only valid"):
+        await request_slack_user_token(
+            client_id="id", client_secret="secret", refresh_token="refresh",
+            code_verifier="verifier",
+        )
+
+
 async def test_user_oauth_rejects_slack_error_body(monkeypatch):
     _patch_transport(monkeypatch, response=_response(200, json={"ok": False, "error": "invalid_refresh_token"}))
     with pytest.raises(SlackOAuthError, match="invalid_refresh_token"):
