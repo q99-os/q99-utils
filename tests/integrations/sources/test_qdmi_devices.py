@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from q99_utils.enums import SourceEnum
+from q99_utils.integrations.core.exceptions import ResourceNotFound
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
 SIMULATOR = "mqt.ddsim.default"
@@ -34,3 +35,8 @@ async def test_a_device_that_only_describes_a_chip_cannot_run_jobs(qpu):
 
     assert device.num_qubits > 0
     assert not device.runnable
+
+
+async def test_an_unknown_device_is_not_found(qpu):
+    with pytest.raises(ResourceNotFound, match="does.not.exist"):
+        await qpu.get_device("does.not.exist")

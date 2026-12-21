@@ -17,7 +17,7 @@ from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import get_integration_class
-from q99_utils.integrations.sources.qdmi import DeviceOpener, QDMIDevice, QDMIIntegration
+from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
 SIMULATOR = "mqt.ddsim.default"
 # Describes an IQM chip, but can't run jobs.
@@ -47,8 +47,17 @@ class DeviceThatNumbersEveryJobOne:
         return SimpleNamespace(id="1", get_counts=lambda: self._counts)
 
 
-def never_open(device_id: str) -> QDMIDevice:
-    raise AssertionError(f"{device_id} was opened")
+class StubDriver:
+    """A stub for MQT's driver: the devices given are the installed ones."""
+
+    def __init__(self, devices: dict[str, DeviceThatNumbersEveryJobOne]) -> None:
+        self._devices = devices
+
+    def registered_device_ids(self) -> list[str]:
+        return list(self._devices)
+
+    def open_device(self, device_id: str) -> DeviceThatNumbersEveryJobOne:
+        return self._devices[device_id]
 
 
 @pytest.fixture
@@ -56,9 +65,9 @@ def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
 
 
-def qpu_opening(open_device: DeviceOpener) -> QDMIIntegration:
-    """An integration that opens devices with the given function instead of MQT's."""
-    return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), open_device=open_device)
+def qpu_with(driver: StubDriver) -> QDMIIntegration:
+    """An integration that lists and opens devices through the stub instead of MQT."""
+    return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=driver)
 
 
 async def wait_until_done(qpu, job, timeout_s=30.0):
@@ -101,7 +110,8 @@ async def test_a_bell_circuit_runs_on_the_simulator(qpu):
 
 
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
-    qpu = qpu_opening(never_open)
+    # No devices at all: only our own check can refuse it.
+    qpu = qpu_with(StubDriver({}))
 
     with pytest.raises(ValueError):
         await qpu.submit(SIMULATOR, BELL, shots=0)
@@ -120,11 +130,14 @@ async def test_an_unknown_device_is_an_integration_error(qpu):
 
 
 async def test_two_devices_can_use_the_same_job_id():
-    devices = {
-        "device.a": DeviceThatNumbersEveryJobOne({"00": 10}),
-        "device.b": DeviceThatNumbersEveryJobOne({"11": 10}),
-    }
-    qpu = qpu_opening(devices.__getitem__)
+    qpu = qpu_with(
+        StubDriver(
+            {
+                "device.a": DeviceThatNumbersEveryJobOne({"00": 10}),
+                "device.b": DeviceThatNumbersEveryJobOne({"11": 10}),
+            }
+        )
+    )
 
     on_a = await qpu.submit("device.a", BELL, shots=10)
     on_b = await qpu.submit("device.b", BELL, shots=10)
