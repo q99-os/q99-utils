@@ -177,3 +177,17 @@ async def test_a_submitted_job_is_logged_without_its_program(qpu, caplog):
     assert "10 shots" in line.getMessage()
     # A program can be a customer's work: never in the logs.
     assert "OPENQASM" not in caplog.text
+
+
+async def test_reading_a_result_is_logged(qpu, caplog):
+    job = await qpu.submit(SIMULATOR, BELL, shots=10)
+    await wait_until_done(qpu, job)
+
+    with caplog.at_level(logging.INFO, logger="q99_utils"):
+        result = await qpu.get_result(job)
+
+    [line] = our_log_lines(caplog)
+    assert line.levelno == logging.INFO
+    assert job.vendor_job_id in line.getMessage()
+    assert SIMULATOR in line.getMessage()
+    assert f"{len(result.counts)} outcomes" in line.getMessage()
