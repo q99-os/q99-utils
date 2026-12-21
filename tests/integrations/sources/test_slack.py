@@ -11,11 +11,15 @@ import httpx
 import pytest
 
 from q99_utils.integrations.sources.slack import (
-    SLACK_AUTH_TEST_URL, SLACK_BOT_TOKEN_URL, SLACK_USER_TOKEN_URL,
+    SLACK_AUTH_TEST_URL, SLACK_BOT_TOKEN_URL, SLACK_USER_SCOPES, SLACK_USER_TOKEN_URL,
     SlackIntegration, SlackOAuthError, request_slack_bot_token, request_slack_user_token,
 )
 from q99_utils.enums import SourceEnum
 from q99_utils.models import OnboardingData
+
+
+def test_personal_consent_covers_file_upload_and_pinned_messages():
+    assert {"files:write", "pins:read"} <= set(SLACK_USER_SCOPES)
 
 
 def _response(status_code: int, *, json=None, text=None) -> httpx.Response:

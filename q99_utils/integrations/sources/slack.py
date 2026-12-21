@@ -19,7 +19,7 @@ SLACK_MCP_URL = "https://mcp.slack.com/mcp"
 SLACK_BOT_SCOPES = ("chat:write", "im:write")
 SLACK_USER_SCOPES = (
     "search:read.public", "search:read.private", "search:read.mpim", "search:read.im",
-    "search:read.files", "search:read.users", "files:read",
+    "search:read.files", "search:read.users", "files:read", "files:write", "pins:read",
     "channels:history", "groups:history", "mpim:history", "im:history",
     "channels:read", "groups:read", "mpim:read", "im:read",
     "chat:write",
