@@ -6,9 +6,10 @@ Like test_qdmi.py, these use the real MQT Core and the devices it ships with.
 from unittest.mock import AsyncMock
 
 import pytest
+from mqt.core import qdmi
 
 from q99_utils.enums import SourceEnum
-from q99_utils.integrations.core.exceptions import ResourceNotFound
+from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
 SIMULATOR = "mqt.ddsim.default"
@@ -16,9 +17,33 @@ SIMULATOR = "mqt.ddsim.default"
 CHIP_ONLY = "mqt.sc.iqm.garnet"
 
 
+BROKEN = "q99.broken"
+
+
+class DriverWithABrokenDevice:
+    """MQT's real driver, plus one installed device that fails when it's opened.
+
+    A real broken device can only be added before MQT is first used, so this
+    stub adds it. It fails the way MQT does: when opened, not when listed.
+    """
+
+    def registered_device_ids(self) -> list[str]:
+        return [*qdmi.builtin_driver.registered_device_ids(), BROKEN]
+
+    def open_device(self, device_id: str) -> qdmi.Device:
+        if device_id == BROKEN:
+            raise RuntimeError("Allocating QDMI session: A fatal error.")
+        return qdmi.builtin_driver.open_device(device_id)
+
+
 @pytest.fixture
 def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
+
+
+@pytest.fixture
+def qpu_with_a_broken_device():
+    return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=DriverWithABrokenDevice())
 
 
 async def test_describe_one_device(qpu):
@@ -40,3 +65,11 @@ async def test_a_device_that_only_describes_a_chip_cannot_run_jobs(qpu):
 async def test_an_unknown_device_is_not_found(qpu):
     with pytest.raises(ResourceNotFound, match="does.not.exist"):
         await qpu.get_device("does.not.exist")
+
+
+async def test_an_installed_device_that_cannot_be_opened_is_an_integration_error(qpu_with_a_broken_device):
+    with pytest.raises(IntegrationError, match=BROKEN) as failure:
+        await qpu_with_a_broken_device.get_device(BROKEN)
+
+    # It's installed, so retrying after a fix may work: not "not found".
+    assert not isinstance(failure.value, ResourceNotFound)
