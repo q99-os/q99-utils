@@ -89,3 +89,10 @@ async def test_list_the_installed_devices(qpu):
         "mqt.sc.iqm.emerald": False,
         "mqt.sc.iqm.garnet": False,
     }
+
+
+async def test_a_device_that_cannot_be_opened_is_left_out_of_the_list(qpu_with_a_broken_device):
+    listed = [device.id for device in await qpu_with_a_broken_device.list_devices()]
+
+    assert BROKEN not in listed
+    assert SIMULATOR in listed
