@@ -16,7 +16,10 @@ from q99_utils.integrations.core.context import IntegrationContext
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.core.qpu import DeviceInfo, JobRef, JobResult, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import register
+from q99_utils.logger import get_logger
 from q99_utils.um_sdk import UserManagerSDK
+
+logger = get_logger(__name__)
 
 
 class QDMIDevice(Protocol):
@@ -80,6 +83,7 @@ class QDMIIntegration(QPUIntegration):
         job = await asyncio.to_thread(_submit, self._driver, device_id, program, shots)
         ref = JobRef(device_id=device_id, vendor_job_id=str(job.id), shots=shots)
         self._jobs[(ref.device_id, ref.vendor_job_id)] = job
+        logger.info("Submitted job %s to %s with %s shots", ref.vendor_job_id, device_id, shots)
         return ref
 
     async def get_status(self, job: JobRef) -> JobStatus:

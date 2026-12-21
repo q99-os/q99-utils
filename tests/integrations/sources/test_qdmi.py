@@ -6,6 +6,7 @@ chip and refuse jobs. A stub stands in only where MQT can't create the case.
 """
 
 import asyncio
+import logging
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -75,6 +76,10 @@ async def wait_until_done(qpu, job, timeout_s=30.0):
     while (status := await qpu.get_status(job)) is not JobStatus.DONE:
         assert asyncio.get_running_loop().time() < deadline, f"job still {status} after {timeout_s} s"
         await asyncio.sleep(0.05)
+
+
+def our_log_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [record for record in caplog.records if record.name.startswith("q99_utils")]
 
 
 def test_qdmi_is_a_registered_integration():
@@ -159,3 +164,16 @@ async def test_a_job_asked_for_on_another_device_is_not_found(qpu):
 async def test_a_device_that_refuses_the_job_is_an_integration_error(qpu):
     with pytest.raises(IntegrationError, match=CHIP_ONLY):
         await qpu.submit(CHIP_ONLY, BELL, shots=10)
+
+
+async def test_a_submitted_job_is_logged_without_its_program(qpu, caplog):
+    with caplog.at_level(logging.INFO, logger="q99_utils"):
+        job = await qpu.submit(SIMULATOR, BELL, shots=10)
+
+    [line] = our_log_lines(caplog)
+    assert line.levelno == logging.INFO
+    assert job.vendor_job_id in line.getMessage()
+    assert SIMULATOR in line.getMessage()
+    assert "10 shots" in line.getMessage()
+    # A program can be a customer's work: never in the logs.
+    assert "OPENQASM" not in caplog.text
