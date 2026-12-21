@@ -1,7 +1,7 @@
 """Payloads exchanged with the User Manager. The enums are re-exported for callers."""
 
 from q99_utils.enums import DatabaseBackendEnum, IntegrationTypeEnum, SourceEnum
-from q99_utils.models.chat import UMMessage
+from q99_utils.models.chat import InteractionStatus, MessageType, UMInteraction, UMMessage
 from q99_utils.models.exports import UMExport
 from q99_utils.models.onboarding import OnboardingData
 from q99_utils.models.permissions import MAILBOX_FILES_PERMISSION, PermissionTokens
@@ -21,6 +21,9 @@ __all__ = [
     "MAILBOX_FILES_PERMISSION",
     "OnboardingData",
     "PermissionTokens",
+    "InteractionStatus",
+    "MessageType",
+    "UMInteraction",
     "UMMessage",
     "TraceGroupStatus",
     "TraceType",

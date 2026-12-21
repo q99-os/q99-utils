@@ -211,7 +211,7 @@ class UserManagerSDK:
         if title is not None:
             payload["title"] = title
         if feature is not None:
-            payload["feature"] = feature # only read by UM when creating a new conversation
+            payload["feature"] = feature  # the section it is written from: a new one starts there, one of another moves
         if space_id is not None:
             payload["space"] = space_id # a new Spaces chat held on this space rather than starting its own
         
