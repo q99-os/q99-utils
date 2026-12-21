@@ -1,7 +1,8 @@
+import asyncio
 import copy
 
 from fastapi import HTTPException, status
-from typing import List, Literal, Optional
+from typing import Callable, ClassVar, List, Literal, Optional
 import httpx
 
 from q99_utils.environment import SHARED_SSL_CONTEXT, USER_MANAGER_URL
@@ -10,12 +11,26 @@ from q99_utils.models import (
     UMReport, UMReportSection, Notify,
 )
 
+# The longest a service waits for its UM service key: a call holds this long before a 503, and pings for the key never space out further.
+SERVICE_KEY_WAIT = 60
+
+
 class UserManagerSDK:
-    def __init__(self, access_token: str | None = None, *, api_key: str | None = None) -> None:
+    _service_key_from: ClassVar[Callable[[], str | None] | None] = None
+    _service_key_ready: ClassVar[asyncio.Event | None] = None
+
+    @staticmethod
+    def use_service_key(read: Callable[[], str | None], ready: asyncio.Event | None = None) -> None:
+        UserManagerSDK._service_key_from = read
+        UserManagerSDK._service_key_ready = ready
+
+    def __init__(self, access_token: str | None = None, *, api_key: str | None = None,
+                 service_key: str | None = None) -> None:
         if access_token and api_key:
             raise ValueError("Pass either access_token or api_key, not both")
         self.access_token = access_token
         self.api_key = api_key
+        self.service_key = service_key
         self.agent: str | None = None
         self.engine_key: str | None = None
         self._client = httpx.AsyncClient(timeout=30.0, verify=SHARED_SSL_CONTEXT)
@@ -37,9 +52,27 @@ class UserManagerSDK:
         json: dict = None,
         clean_output: bool = False
     ):
-        headers = headers or {}
+        headers = dict(headers or {})
         if self.access_token:
             headers["Authorization"] = self.access_token
+            service_key = self.service_key
+            read = UserManagerSDK._service_key_from
+            if not service_key and read:
+                service_key = read()
+                ready = UserManagerSDK._service_key_ready
+                if not service_key and ready is not None:
+                    try:
+                        await asyncio.wait_for(ready.wait(), SERVICE_KEY_WAIT)
+                    except TimeoutError:
+                        pass
+                    service_key = read()
+                if not service_key:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="The connection isn't ready yet. Try again in a moment.",
+                    )
+            if service_key:
+                headers["X-Service-Key"] = service_key
         elif self.api_key:
             headers["Authorization"] = f"Api-Key {self.api_key}"
         if self.agent:
