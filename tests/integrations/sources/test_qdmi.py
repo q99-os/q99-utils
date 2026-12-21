@@ -191,3 +191,22 @@ async def test_reading_a_result_is_logged(qpu, caplog):
     assert job.vendor_job_id in line.getMessage()
     assert SIMULATOR in line.getMessage()
     assert f"{len(result.counts)} outcomes" in line.getMessage()
+
+
+async def test_checking_a_status_logs_nothing(qpu, caplog):
+    # Pollers check often: a line each time would drown the logs.
+    job = await qpu.submit(SIMULATOR, BELL, shots=10)
+
+    with caplog.at_level(logging.DEBUG, logger="q99_utils"):
+        await qpu.get_status(job)
+
+    assert our_log_lines(caplog) == []
+
+
+@pytest.mark.parametrize("device_id", ["no.such.device", CHIP_ONLY])
+async def test_a_submit_that_fails_logs_nothing(qpu, caplog, device_id):
+    # The host gets the error and decides what to log.
+    with caplog.at_level(logging.DEBUG, logger="q99_utils"), pytest.raises(IntegrationError):
+        await qpu.submit(device_id, BELL, shots=10)
+
+    assert our_log_lines(caplog) == []

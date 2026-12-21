@@ -3,6 +3,7 @@
 Like test_qdmi.py, these use the real MQT Core and the devices it ships with.
 """
 
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -96,3 +97,12 @@ async def test_a_device_that_cannot_be_opened_is_left_out_of_the_list(qpu_with_a
 
     assert BROKEN not in listed
     assert SIMULATOR in listed
+
+
+@pytest.mark.parametrize("device_id", ["does.not.exist", BROKEN])
+async def test_describing_a_device_that_fails_logs_nothing(qpu_with_a_broken_device, caplog, device_id):
+    # The host gets the error and decides what to log.
+    with caplog.at_level(logging.DEBUG, logger="q99_utils"), pytest.raises(IntegrationError):
+        await qpu_with_a_broken_device.get_device(device_id)
+
+    assert [record for record in caplog.records if record.name.startswith("q99_utils")] == []
