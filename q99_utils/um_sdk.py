@@ -94,12 +94,12 @@ class UserManagerSDK:
                 detail=f"User Manager unavailable: {exc}"
             )# UM does not respond
 
-        if response.status_code >= 400:
+        if response.is_error:
             raise HTTPException(
                 status_code=response.status_code,
                 detail=response.json(),
             )
-        if response.status_code == 204 or not response.content:
+        if response.status_code == status.HTTP_204_NO_CONTENT or not response.content:
             return None
 
         if clean_output:

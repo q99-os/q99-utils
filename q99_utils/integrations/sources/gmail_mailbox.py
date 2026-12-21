@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
+from fastapi import status
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core import (
@@ -57,7 +58,7 @@ class GmailMailboxIntegration(MailboxIntegration):
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
             response = await client.post(GOOGLE_TOKEN_URL, data=form)
 
-        if response.status_code < 400:
+        if not response.is_error:
             return response.json()["access_token"]
 
         error = response.json().get("error") if response.content else None
@@ -166,9 +167,9 @@ class GmailMailboxIntegration(MailboxIntegration):
                 method, url, headers={"Authorization": f"Bearer {token}"}, json=json, params=params
             )
 
-        if response.status_code == 404:
+        if response.status_code == status.HTTP_404_NOT_FOUND:
             raise ResourceNotFound(f"Gmail has no resource at {url}")
-        if response.status_code >= 400:
+        if response.is_error:
             raise IntegrationError(f"Gmail {method} {url} failed with {response.status_code}: {response.text[:300]}")
         return response.json() if response.content else {}
 

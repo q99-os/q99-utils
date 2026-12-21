@@ -7,6 +7,7 @@ import secrets
 from urllib.parse import urlencode
 
 import httpx
+from fastapi import status
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
@@ -118,7 +119,8 @@ class ActivepiecesPlatform(AppPlatform):
             "value": value,
         }
         response = await self._request("POST", "/v1/app-connections", json=body)
-        if response.status_code in (400, 401, 403, 422):
+        if response.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN,
+                                    status.HTTP_422_UNPROCESSABLE_CONTENT):
             raise CredentialValidationError("The app rejected these credentials.", source=source)
         if response.is_error:
             raise IntegrationError(f"Couldn't save the {source} connection ({response.status_code}).")
@@ -177,7 +179,7 @@ class ActivepiecesPlatform(AppPlatform):
             await self._sign_in()
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             response = await client.request(method, f"{self.url}/api{path}", headers=self._headers(), **kwargs)
-            if response.status_code == 401:
+            if response.status_code == status.HTTP_401_UNAUTHORIZED:
                 await self._sign_in()
                 response = await client.request(method, f"{self.url}/api{path}", headers=self._headers(), **kwargs)
         return response
@@ -187,7 +189,7 @@ class ActivepiecesPlatform(AppPlatform):
         body = {"email": self.email, "password": self.password}
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             response = await client.post(f"{self.url}/api/v1/authentication/sign-in", json=body)
-            if response.status_code == 401:
+            if response.status_code == status.HTTP_401_UNAUTHORIZED:
                 sign_up = {**body, "firstName": "Quantos", "lastName": "Service", "trackEvents": False,
                            "newsLetter": False}
                 response = await client.post(f"{self.url}/api/v1/authentication/sign-up", json=sign_up)

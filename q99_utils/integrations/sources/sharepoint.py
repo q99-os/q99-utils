@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
+from fastapi import status
 
 from q99_utils.integrations.core import (
     GRAPH_BASE_URL,
@@ -231,7 +232,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                 await self._rate_limiter.acquire()
                 for attempt in range(5):
                     response = await client.get(url, headers=headers, params=params)
-                    if response.status_code == 429:
+                    if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
                         retry_after = int(response.headers.get("Retry-After", 2 ** attempt))
                         logger.warning(f"[SharepointIntegration] 429 rate-limited, retrying in {retry_after}s")
                         await asyncio.sleep(retry_after)
@@ -269,7 +270,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
             try:
                 all_items, new_delta_link = await _fetch_all_items(start_url)
             except httpx.HTTPStatusError as e:
-                if e.response.status_code == 410:
+                if e.response.status_code == status.HTTP_410_GONE:
                     logger.warning(f"[SharepointIntegration] Delta token expired for drive={drive_id}, falling back to full sync")
                     if self.credential_id:
                         cursors_local.pop(delta_key, None)
@@ -484,7 +485,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                         url, headers={"Authorization": f"Bearer {access_token}"},
                         follow_redirects=True,
                     )
-                if response.status_code == 401 and attempt == 1:
+                if response.status_code == status.HTTP_401_UNAUTHORIZED and attempt == 1:
                     self._session = None
                     continue
                 response.raise_for_status()

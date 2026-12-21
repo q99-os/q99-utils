@@ -5,6 +5,7 @@ from __future__ import annotations
 from urllib.parse import quote
 
 import httpx
+from fastapi import status
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import CredentialValidationError, IntegrationError
@@ -41,7 +42,7 @@ class DatawellIntegration(DccsoftConnectionIntegration):
                 response = await client.request(method, f"{company_url}{DAILY_MUDS_PATH}{path}", **kwargs)
         except httpx.HTTPError:
             raise IntegrationError("Datawell could not be reached to sync daily mud records.") from None
-        if response.status_code == 401:
+        if response.status_code == status.HTTP_401_UNAUTHORIZED:
             raise CredentialValidationError(
                 "Datawell rejected the sync username or password.", source=str(self.source),
             )
@@ -49,9 +50,10 @@ class DatawellIntegration(DccsoftConnectionIntegration):
             body = response.json()
         except ValueError:
             body = None
-        if response.status_code in (400, 404) and isinstance(body, dict) and body.get("errorCode"):
+        refused = response.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_404_NOT_FOUND)
+        if refused and isinstance(body, dict) and body.get("errorCode"):
             raise DailyMudRejected(str(body["errorCode"]), str(body.get("description") or ""))
-        if response.status_code != 200 or not isinstance(body, dict):
+        if response.status_code != status.HTTP_200_OK or not isinstance(body, dict):
             raise IntegrationError(f"Datawell answered HTTP {response.status_code} to a daily mud sync.")
         return body
 
