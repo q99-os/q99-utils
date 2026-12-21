@@ -7,6 +7,7 @@ class IntegrationTypeEnum(StrEnum):
     chat_model = "chat_model"
     embeddings_model = "embeddings_model"
     reasoning_model = "reasoning_model"
+    voice_model = "voice_model"
     bot = "bot"
     email = "email"
     idp = "idp"
