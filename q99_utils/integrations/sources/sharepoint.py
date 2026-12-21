@@ -557,18 +557,19 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         return values["value"]
 
-    async def list_tree(self, path: str = "") -> Tuple[List[ResourceNode], bool]:
+    async def list_tree(self, path: str = "", drive_id: Optional[str] = None) -> Tuple[List[ResourceNode], bool]:
+        """Folders under `path`, in `drive_id`'s library when given, else the site's default library."""
         credentials: OnboardingData = await self.get_credentials()
         access_token = await self.get_access_token(credentials)
 
-        site_id = credentials.site_id
         headers = {"Authorization": f"Bearer {access_token}"}
 
-        clean = path.strip("/")
-        if clean:
-            url = f"{GRAPH_BASE_URL}/sites/{site_id}/drive/root:/{clean}:/children"
+        if drive_id:
+            root = f"{GRAPH_BASE_URL}/drives/{quote(drive_id, safe='')}/root"
         else:
-            url = f"{GRAPH_BASE_URL}/sites/{site_id}/drive/root/children"
+            root = f"{GRAPH_BASE_URL}/sites/{credentials.site_id}/drive/root"
+        clean = path.strip("/")
+        url = f"{root}:/{quote(clean, safe='/')}:/children" if clean else f"{root}/children"
 
         nodes: List[ResourceNode] = []
         next_url: Optional[str] = url
@@ -598,6 +599,64 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                 next_url = data.get("@odata.nextLink")
 
         return nodes, False
+
+    async def list_libraries(self) -> List[ResourceNode]:
+        """The site's document libraries, each as a node whose `path` is its drive id."""
+        credentials: OnboardingData = await self.get_credentials()
+        access_token = await self.get_access_token(credentials)
+
+        libraries: List[ResourceNode] = []
+        next_url: Optional[str] = f"{GRAPH_BASE_URL}/sites/{credentials.site_id}/drives?$select=id,name,driveType"
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            while next_url:
+                response = await client.get(next_url, headers={"Authorization": f"Bearer {access_token}"})
+                response.raise_for_status()
+                data = response.json()
+                libraries += [
+                    ResourceNode(name=drive["name"], path=drive["id"], node_type="folder", has_children=True)
+                    for drive in data.get("value", [])
+                    if drive.get("driveType") == "documentLibrary"
+                ]
+                next_url = data.get("@odata.nextLink")
+        return libraries
+
+    # Graph requires upload-session chunks in multiples of 320 KiB.
+    UPLOAD_CHUNK_BYTES = 320 * 1024 * 16
+
+    async def upload_file(self, drive_id: str, folder_path: str, filename: str, content: bytes) -> Dict[str, str]:
+        """Upload into `folder_path` of `drive_id`'s library. A taken name gets a number; nothing is replaced.
+
+        Raises `httpx.HTTPStatusError` when Graph refuses (403: the app has no write grant on the site).
+        """
+        if not content:
+            raise ValueError("Nothing to upload.")
+        credentials: OnboardingData = await self.get_credentials()
+        access_token = await self.get_access_token(credentials)
+
+        target = quote("/".join(part for part in (folder_path.strip("/"), filename) if part), safe="/")
+        async with httpx.AsyncClient(timeout=180) as client:
+            session = await client.post(
+                f"{GRAPH_BASE_URL}/drives/{quote(drive_id, safe='')}/root:/{target}:/createUploadSession",
+                headers={"Authorization": f"Bearer {access_token}"},
+                json={"item": {"@microsoft.graph.conflictBehavior": "rename"}},
+            )
+            session.raise_for_status()
+            upload_url = session.json()["uploadUrl"]
+
+            # The upload URL is pre-authorised; sending the bearer token to it is refused.
+            total = len(content)
+            for start in range(0, total, self.UPLOAD_CHUNK_BYTES):
+                chunk = content[start:start + self.UPLOAD_CHUNK_BYTES]
+                response = await client.put(
+                    upload_url,
+                    content=chunk,
+                    headers={"Content-Range": f"bytes {start}-{start + len(chunk) - 1}/{total}"},
+                )
+                response.raise_for_status()
+
+        # the committed item may come without webUrl; the file is saved either way
+        item = response.json()
+        return {"name": item.get("name", filename), "web_url": item.get("webUrl")}
 
 
 __all__ = ["SharepointIntegration"]
