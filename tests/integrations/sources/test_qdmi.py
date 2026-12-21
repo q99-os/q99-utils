@@ -48,16 +48,33 @@ class DeviceThatNumbersEveryJobOne:
         return SimpleNamespace(id="1", get_counts=lambda: self._counts)
 
 
+class DeviceThatRefusesWith:
+    """A stub: refuses every job with the error given.
+
+    MQT turns QDMI's "invalid argument" into ValueError and "out of range" into
+    IndexError, but nothing our submit sends makes DDSIM raise either.
+    """
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
+        raise self._error
+
+
+StubDevice = DeviceThatNumbersEveryJobOne | DeviceThatRefusesWith
+
+
 class StubDriver:
     """A stub for MQT's driver: the devices given are the installed ones."""
 
-    def __init__(self, devices: dict[str, DeviceThatNumbersEveryJobOne]) -> None:
+    def __init__(self, devices: dict[str, StubDevice]) -> None:
         self._devices = devices
 
     def registered_device_ids(self) -> list[str]:
         return list(self._devices)
 
-    def open_device(self, device_id: str) -> DeviceThatNumbersEveryJobOne:
+    def open_device(self, device_id: str) -> StubDevice:
         return self._devices[device_id]
 
 
@@ -164,6 +181,17 @@ async def test_a_job_asked_for_on_another_device_is_not_found(qpu):
 async def test_a_device_that_refuses_the_job_is_an_integration_error(qpu):
     with pytest.raises(IntegrationError, match=CHIP_ONLY):
         await qpu.submit(CHIP_ONLY, BELL, shots=10)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [ValueError("Submitting job: Invalid argument."), IndexError("Submitting job: Out of range.")],
+)
+async def test_every_kind_of_refusal_mqt_raises_is_an_integration_error(refusal):
+    qpu = qpu_with(StubDriver({"device.a": DeviceThatRefusesWith(refusal)}))
+
+    with pytest.raises(IntegrationError, match="device.a"):
+        await qpu.submit("device.a", BELL, shots=10)
 
 
 async def test_a_submitted_job_is_logged_without_its_program(qpu, caplog):
