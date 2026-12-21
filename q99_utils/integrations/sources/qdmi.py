@@ -41,6 +41,7 @@ class QDMIDriver(Protocol):
 
     def open_device(self, device_id: str) -> QDMIDevice: ...
 
+
 # How MQT reports a device's refusal: RuntimeError, except "invalid argument"
 # (ValueError) and "out of range" (IndexError).
 _DEVICE_ERRORS = (RuntimeError, ValueError, IndexError)
