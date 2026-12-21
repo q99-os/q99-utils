@@ -62,6 +62,10 @@ class QPUIntegration(SourceIntegrationInterface):
     """
 
     @abstractmethod
+    async def list_devices(self) -> list[DeviceInfo]:
+        """Every device this integration can reach, and whether each can run jobs."""
+
+    @abstractmethod
     async def get_device(self, device_id: str) -> DeviceInfo:
         """What the device is, and whether it can run jobs."""
 
