@@ -11,6 +11,8 @@ from q99_utils.enums import SourceEnum
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
 
 SIMULATOR = "mqt.ddsim.default"
+# Describes an IQM chip, but can't run jobs.
+CHIP_ONLY = "mqt.sc.iqm.garnet"
 
 
 @pytest.fixture
@@ -25,3 +27,10 @@ async def test_describe_one_device(qpu):
     assert "DDSIM" in device.name
     assert device.num_qubits > 0
     assert device.runnable
+
+
+async def test_a_device_that_only_describes_a_chip_cannot_run_jobs(qpu):
+    device = await qpu.get_device(CHIP_ONLY)
+
+    assert device.num_qubits > 0
+    assert not device.runnable

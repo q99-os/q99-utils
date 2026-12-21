@@ -27,6 +27,8 @@ class QDMIDevice(Protocol):
 
     def qubits_num(self) -> int: ...
 
+    def supported_program_formats(self) -> list[qdmi.ProgramFormat]: ...
+
     def submit_job(self, program: str, program_format: qdmi.ProgramFormat, num_shots: int) -> qdmi.Job: ...
 
 
@@ -90,7 +92,13 @@ class QDMIIntegration(QPUIntegration):
 
 def _describe(open_device: DeviceOpener, device_id: str) -> DeviceInfo:
     device = open_device(device_id)
-    return DeviceInfo(id=device_id, name=device.name(), num_qubits=device.qubits_num(), runnable=True)
+    return DeviceInfo(
+        id=device_id,
+        name=device.name(),
+        num_qubits=device.qubits_num(),
+        # Our submit always sends OpenQASM 3.
+        runnable=qdmi.ProgramFormat.QASM3 in device.supported_program_formats(),
+    )
 
 
 def _submit(open_device: DeviceOpener, device_id: str, program: str, shots: int) -> qdmi.Job:
