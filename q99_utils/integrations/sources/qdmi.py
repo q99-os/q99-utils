@@ -93,6 +93,7 @@ class QDMIIntegration(QPUIntegration):
     async def get_result(self, job: JobRef) -> JobResult:
         """The measurements of a job whose status is DONE."""
         counts = await asyncio.to_thread(self._job(job).get_counts)
+        logger.info("Read the result of job %s on %s: %s outcomes", job.vendor_job_id, job.device_id, len(counts))
         return JobResult(counts=dict(counts))
 
     def _job(self, job: JobRef) -> qdmi.Job:
