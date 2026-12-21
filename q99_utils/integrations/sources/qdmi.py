@@ -70,7 +70,10 @@ class QDMIIntegration(QPUIntegration):
 
     async def list_devices(self) -> list[DeviceInfo]:
         """Opens every installed device, one at a time, to describe it."""
-        return await asyncio.to_thread(_describe_all, self._driver)
+        devices = await asyncio.to_thread(_describe_all, self._driver)
+        runnable = sum(device.runnable for device in devices)
+        logger.info("Found %s QDMI devices, %s can run jobs", len(devices), runnable)
+        return devices
 
     async def get_device(self, device_id: str) -> DeviceInfo:
         return await asyncio.to_thread(_describe, self._driver, device_id)
@@ -130,9 +133,9 @@ def _describe_all(driver: QDMIDriver) -> list[DeviceInfo]:
     for device_id in driver.registered_device_ids():
         try:
             devices.append(_describe(driver, device_id))
-        except IntegrationError:
-            # One broken device mustn't hide the others.
-            continue
+        except IntegrationError as exc:
+            # One broken device mustn't hide the others, but someone should hear about it.
+            logger.warning("Left QDMI device %s out of the list: %s", device_id, exc, exc_info=True)
     return devices
 
 
