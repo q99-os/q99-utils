@@ -111,8 +111,60 @@ class StubDriver:
     def registered_device_ids(self) -> list[str]:
         return list(self._devices)
 
-    def open_device(self, device_id: str) -> StubDevice:
+    def open_device(self, device_id: str, *, token: str | None = None) -> StubDevice:
         return self._devices[device_id]
+
+
+class VendorThatShowsJobsOnlyToTheirOwner:
+    """A stub for a paid vendor's driver, with one device, ``vendor.qpu``.
+
+    A device opened with a token sees only the jobs submitted with that token,
+    the way IBM's and Braket's tie jobs to an account. No paid vendor runs
+    locally, so this can't be checked against a real one yet.
+    """
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, tuple[str | None, SimpleNamespace]] = {}
+
+    def registered_device_ids(self) -> list[str]:
+        return ["vendor.qpu"]
+
+    def open_device(self, device_id: str, *, token: str | None = None) -> "VendorDeviceSession":
+        return VendorDeviceSession(self._jobs, token)
+
+
+class VendorDeviceSession:
+    def __init__(self, jobs: dict[str, tuple[str | None, SimpleNamespace]], token: str | None) -> None:
+        self._jobs = jobs
+        self._token = token
+
+    def supported_program_formats(self) -> list[qdmi.ProgramFormat]:
+        return [qdmi.ProgramFormat.QASM3]
+
+    def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
+        job = SimpleNamespace(id=str(len(self._jobs) + 1), check=lambda: qdmi.Job.Status.QUEUED)
+        self._jobs[job.id] = (self._token, job)
+        return job
+
+    def retrieve_job_by_id(self, job_id: str) -> SimpleNamespace:
+        owner, job = self._jobs[job_id]
+        if owner != self._token:
+            raise RuntimeError("Retrieving job: Permission denied.")
+        return job
+
+
+def user_manager_that_returns(credential: dict[str, str]) -> AsyncMock:
+    um_sdk = AsyncMock()
+    um_sdk.get_credential.return_value = credential
+    return um_sdk
+
+
+def qpu_of_a_company(driver: VendorThatShowsJobsOnlyToTheirOwner, api_key: str) -> QDMIIntegration:
+    """An integration that acts for one company, whose credential holds ``api_key``."""
+    um_sdk = user_manager_that_returns({"source": SourceEnum.qdmi, "api_key": api_key})
+    qpu = QDMIIntegration(source=SourceEnum.qdmi, um_sdk=um_sdk, driver=driver, submitted_jobs=SubmittedJobs())
+    qpu.credential_id = f"credential-with-{api_key}"
+    return qpu
 
 
 @pytest.fixture
@@ -236,11 +288,12 @@ async def test_a_job_can_be_followed_from_another_instance(qpu):
 
 
 async def test_a_job_cannot_be_followed_with_another_credential():
-    owner = QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
+    # The simulator takes no token, so the credentials hold none.
+    owner = QDMIIntegration(source=SourceEnum.qdmi, um_sdk=user_manager_that_returns({"source": SourceEnum.qdmi}))
     owner.credential_id = "credential-of-company-a"
     job = await owner.submit(SIMULATOR, BELL, shots=10)
 
-    stranger = QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
+    stranger = QDMIIntegration(source=SourceEnum.qdmi, um_sdk=user_manager_that_returns({"source": SourceEnum.qdmi}))
     stranger.credential_id = "credential-of-company-b"
 
     with pytest.raises(ResourceNotFound):
@@ -260,6 +313,26 @@ async def test_after_a_restart_a_job_is_looked_up_on_its_device():
     )
 
     assert await after_the_restart.get_status(job) is JobStatus.QUEUED
+
+
+async def test_on_a_paid_device_a_company_follows_its_own_job_from_a_new_integration():
+    vendor = VendorThatShowsJobsOnlyToTheirOwner()
+    job = await qpu_of_a_company(vendor, api_key="token-of-company-a").submit("vendor.qpu", BELL, shots=10)
+
+    # The engine builds a new integration for every call; it remembers no job.
+    later = qpu_of_a_company(vendor, api_key="token-of-company-a")
+
+    assert await later.get_status(job) is JobStatus.QUEUED
+
+
+async def test_on_a_paid_device_a_company_cannot_read_another_companys_job():
+    vendor = VendorThatShowsJobsOnlyToTheirOwner()
+    job = await qpu_of_a_company(vendor, api_key="token-of-company-a").submit("vendor.qpu", BELL, shots=10)
+
+    company_b = qpu_of_a_company(vendor, api_key="token-of-company-b")
+
+    with pytest.raises(ResourceNotFound):
+        await company_b.get_status(job)
 
 
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():

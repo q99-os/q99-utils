@@ -41,7 +41,7 @@ class QDMIDriver(Protocol):
 
     def registered_device_ids(self) -> list[str]: ...
 
-    def open_device(self, device_id: str) -> QDMIDevice: ...
+    def open_device(self, device_id: str, *, token: str | None = None) -> QDMIDevice: ...
 
 
 # How MQT reports a device's refusal: RuntimeError, except "invalid argument"
@@ -124,7 +124,8 @@ class QDMIIntegration(QPUIntegration):
         # JobRef checks shots too, but only after the job has reached the device.
         if shots <= 0:
             raise ValueError(f"shots must be positive, got {shots}")
-        job = await asyncio.to_thread(_submit, self._driver, device_id, program, shots)
+        token = await self._token()
+        job = await asyncio.to_thread(_submit, self._driver, device_id, token, program, shots)
         ref = JobRef(device_id=device_id, vendor_job_id=str(job.id), shots=shots)
         self._submitted_jobs.add(self.credential_id, ref, job)
         logger.info("Submitted job %s to %s with %s shots", ref.vendor_job_id, device_id, shots)
@@ -158,29 +159,39 @@ class QDMIIntegration(QPUIntegration):
             return
         await asyncio.to_thread(live_job.cancel)
 
+    async def _token(self) -> str | None:
+        """The caller's token for the device, so the vendor shows them only their own jobs.
+
+        None when the call has no credential: the simulators need none.
+        """
+        if self.credential_id is None:
+            return None
+        return (await self.get_credentials()).api_key
+
     async def _job(self, job: JobRef) -> qdmi.Job:
         try:
             return self._submitted_jobs.find(self.credential_id, job)
         except ResourceNotFound:
             # Submitted before a restart, or by another process: ask its device.
-            handle = await asyncio.to_thread(_look_up, self._driver, job)
+            handle = await asyncio.to_thread(_look_up, self._driver, job, await self._token())
             self._submitted_jobs.add(self.credential_id, job, handle)
             return handle
 
 
-def _open(driver: QDMIDriver, device_id: str) -> QDMIDevice:
+def _open(driver: QDMIDriver, device_id: str, token: str | None) -> QDMIDevice:
     """The opened device. ``ResourceNotFound`` if it isn't installed, ``IntegrationError`` if it won't open."""
     # Checked against the installed devices, so we never have to read MQT's error text.
     if device_id not in driver.registered_device_ids():
         raise ResourceNotFound(f"No QDMI device {device_id!r}.")
     try:
-        return driver.open_device(device_id)
+        return driver.open_device(device_id, token=token)
     except _DEVICE_ERRORS as exc:
         raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {exc}") from exc
 
 
 def _describe(driver: QDMIDriver, device_id: str) -> DeviceInfo:
-    device = _open(driver, device_id)
+    # Describing a device doesn't use the caller's credentials yet.
+    device = _open(driver, device_id, token=None)
     return DeviceInfo(
         id=device_id,
         name=device.name(),
@@ -205,8 +216,8 @@ def _describe_all(driver: QDMIDriver) -> list[DeviceInfo]:
     return devices
 
 
-def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdmi.Job:
-    device = _open(driver, device_id)
+def _submit(driver: QDMIDriver, device_id: str, token: str | None, program: str, shots: int) -> qdmi.Job:
+    device = _open(driver, device_id, token)
     # Checked first: MQT would refuse with just "Setting programs".
     if not _can_run_jobs(device):
         raise IntegrationError(f"QDMI device {device_id!r} only describes a chip: it can't run jobs.")
@@ -216,8 +227,8 @@ def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdm
         raise IntegrationError(f"QDMI device {device_id!r} did not accept the job: {exc}") from exc
 
 
-def _look_up(driver: QDMIDriver, job: JobRef) -> qdmi.Job:
-    device = _open(driver, job.device_id)
+def _look_up(driver: QDMIDriver, job: JobRef, token: str | None) -> qdmi.Job:
+    device = _open(driver, job.device_id, token)
     try:
         return device.retrieve_job_by_id(job.vendor_job_id)
     except _DEVICE_ERRORS as exc:

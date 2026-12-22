@@ -30,10 +30,10 @@ class DriverWithABrokenDevice:
     def registered_device_ids(self) -> list[str]:
         return [*qdmi.builtin_driver.registered_device_ids(), BROKEN]
 
-    def open_device(self, device_id: str) -> qdmi.Device:
+    def open_device(self, device_id: str, *, token: str | None = None) -> qdmi.Device:
         if device_id == BROKEN:
             raise RuntimeError("Allocating QDMI session: A fatal error.")
-        return qdmi.builtin_driver.open_device(device_id)
+        return qdmi.builtin_driver.open_device(device_id, token=token)
 
 
 def our_log_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
