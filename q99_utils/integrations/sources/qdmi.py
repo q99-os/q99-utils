@@ -46,13 +46,15 @@ class QDMIDriver(Protocol):
 # (ValueError) and "out of range" (IndexError).
 _DEVICE_ERRORS = (RuntimeError, ValueError, IndexError)
 
-_ENDED = {qdmi.Job.Status.DONE, qdmi.Job.Status.FAILED, qdmi.Job.Status.CANCELED}
+_STATES_OF_A_JOB_THAT_HAS_ENDED = {qdmi.Job.Status.DONE, qdmi.Job.Status.FAILED, qdmi.Job.Status.CANCELED}
 
-# A job that ended this way never gets a result; in any other state it's still on its way.
-_WHY_THERE_IS_NO_RESULT = {
+# How the error describes a job that has no result: one that ended without
+# one, or, in any other state, one that is still on its way.
+_DESCRIPTION_OF_JOBS_THAT_ENDED_WITHOUT_A_RESULT = {
     qdmi.Job.Status.FAILED: "failed",
     qdmi.Job.Status.CANCELED: "was cancelled",
 }
+_DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY = "is not done yet"
 
 
 @register(SourceEnum.qdmi)
@@ -109,15 +111,19 @@ class QDMIIntegration(QPUIntegration):
             counts = await asyncio.to_thread(live_job.get_counts)
         except RuntimeError as exc:
             status = await asyncio.to_thread(live_job.check)
-            why = _WHY_THERE_IS_NO_RESULT.get(status, "is not done yet")
-            raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {why}: it has no result.") from exc
+            job_situation = _DESCRIPTION_OF_JOBS_THAT_ENDED_WITHOUT_A_RESULT.get(
+                status, _DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY
+            )
+            raise IntegrationError(
+                f"Job {job.vendor_job_id} on {job.device_id} {job_situation}: it has no result."
+            ) from exc
         logger.info("Read the result of job %s on %s: %s outcomes", job.vendor_job_id, job.device_id, len(counts))
         return JobResult(counts=dict(counts))
 
     async def cancel(self, job: JobRef) -> None:
         live_job = self._job(job)
         # MQT refuses to cancel a job that is done or failed.
-        if await asyncio.to_thread(live_job.check) in _ENDED:
+        if await asyncio.to_thread(live_job.check) in _STATES_OF_A_JOB_THAT_HAS_ENDED:
             return
         await asyncio.to_thread(live_job.cancel)
 
