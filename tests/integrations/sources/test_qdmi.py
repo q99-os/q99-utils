@@ -250,11 +250,6 @@ async def test_a_job_asked_for_on_another_device_is_not_found(qpu):
         await qpu.get_status(on_another_device)
 
 
-async def test_a_device_that_refuses_the_job_is_an_integration_error(qpu):
-    with pytest.raises(IntegrationError, match=CHIP_ONLY):
-        await qpu.submit(CHIP_ONLY, BELL, shots=10)
-
-
 async def test_submitting_to_a_device_that_only_describes_a_chip_says_it_cannot_run_jobs(qpu):
     with pytest.raises(IntegrationError, match=f"{CHIP_ONLY}.* can't run jobs"):
         await qpu.submit(CHIP_ONLY, BELL, shots=10)
