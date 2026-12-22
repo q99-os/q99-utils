@@ -103,6 +103,9 @@ class QDMIIntegration(QPUIntegration):
         logger.info("Read the result of job %s on %s: %s outcomes", job.vendor_job_id, job.device_id, len(counts))
         return JobResult(counts=dict(counts))
 
+    async def cancel(self, job: JobRef) -> None:
+        await asyncio.to_thread(self._job(job).cancel)
+
     def _job(self, job: JobRef) -> qdmi.Job:
         try:
             return self._jobs[(job.device_id, job.vendor_job_id)]

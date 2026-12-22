@@ -33,6 +33,13 @@ cx q[0], q[1];
 c = measure q;
 """
 
+# Big enough that DDSIM is still on it when the test cancels it.
+SLOW = (
+    'OPENQASM 3.0; include "stdgates.inc"; qubit[24] q; bit[24] c; '
+    + " ".join(f"h q[{i}];" for i in range(24)) * 30
+    + " c = measure q;"
+)
+
 
 class DeviceThatNumbersEveryJobOne:
     """A stub: every job it takes gets id "1" and the counts given.
@@ -143,6 +150,14 @@ async def test_the_result_of_a_failed_job_says_it_failed(qpu):
 
     with pytest.raises(IntegrationError, match=f"Job {job.vendor_job_id} on {SIMULATOR} failed"):
         await qpu.get_result(job)
+
+
+async def test_a_cancelled_job_ends_cancelled(qpu):
+    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
+
+    await qpu.cancel(job)
+
+    assert await qpu.get_status(job) is JobStatus.CANCELED
 
 
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
