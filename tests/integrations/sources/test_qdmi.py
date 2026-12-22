@@ -160,6 +160,15 @@ async def test_a_cancelled_job_ends_cancelled(qpu):
     assert await qpu.get_status(job) is JobStatus.CANCELED
 
 
+async def test_cancelling_a_finished_job_leaves_it_finished(qpu):
+    job = await qpu.submit(SIMULATOR, BELL, shots=10)
+    await wait_until(qpu, job, JobStatus.DONE)
+
+    await qpu.cancel(job)
+
+    assert await qpu.get_status(job) is JobStatus.DONE
+
+
 async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu):
     job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
     await qpu.cancel(job)
