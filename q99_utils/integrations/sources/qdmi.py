@@ -113,7 +113,11 @@ class QDMIIntegration(QPUIntegration):
         return JobResult(counts=dict(counts))
 
     async def cancel(self, job: JobRef) -> None:
-        await asyncio.to_thread(self._job(job).cancel)
+        live_job = self._job(job)
+        # MQT refuses to cancel a job that has already ended.
+        if await asyncio.to_thread(live_job.check) is qdmi.Job.Status.DONE:
+            return
+        await asyncio.to_thread(live_job.cancel)
 
     def _job(self, job: JobRef) -> qdmi.Job:
         try:
