@@ -33,6 +33,8 @@ class QDMIDevice(Protocol):
 
     def submit_job(self, program: str, program_format: qdmi.ProgramFormat, num_shots: int) -> qdmi.Job: ...
 
+    def retrieve_job_by_id(self, job_id: str) -> qdmi.Job: ...
+
 
 class QDMIDriver(Protocol):
     """Lists the installed devices and opens them. MQT's ``qdmi.builtin_driver`` is one."""
@@ -129,12 +131,13 @@ class QDMIIntegration(QPUIntegration):
         return ref
 
     async def get_status(self, job: JobRef) -> JobStatus:
-        status = await asyncio.to_thread(self._job(job).check)
+        live_job = await self._job(job)
+        status = await asyncio.to_thread(live_job.check)
         return JobStatus(status.name)
 
     async def get_result(self, job: JobRef) -> JobResult:
         """The measurements of a job whose status is DONE."""
-        live_job = self._job(job)
+        live_job = await self._job(job)
         try:
             counts = await asyncio.to_thread(live_job.get_counts)
         except RuntimeError as exc:
@@ -149,14 +152,20 @@ class QDMIIntegration(QPUIntegration):
         return JobResult(counts=dict(counts))
 
     async def cancel(self, job: JobRef) -> None:
-        live_job = self._job(job)
+        live_job = await self._job(job)
         # MQT refuses to cancel a job that is done or failed.
         if await asyncio.to_thread(live_job.check) in _STATES_OF_A_JOB_THAT_HAS_ENDED:
             return
         await asyncio.to_thread(live_job.cancel)
 
-    def _job(self, job: JobRef) -> qdmi.Job:
-        return self._submitted_jobs.find(self.credential_id, job)
+    async def _job(self, job: JobRef) -> qdmi.Job:
+        try:
+            return self._submitted_jobs.find(self.credential_id, job)
+        except ResourceNotFound:
+            # Submitted before a restart, or by another process: ask its device.
+            handle = await asyncio.to_thread(_look_up, self._driver, job)
+            self._submitted_jobs.add(self.credential_id, job, handle)
+            return handle
 
 
 def _open(driver: QDMIDriver, device_id: str) -> QDMIDevice:
@@ -205,3 +214,12 @@ def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdm
         return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
     except _DEVICE_ERRORS as exc:
         raise IntegrationError(f"QDMI device {device_id!r} did not accept the job: {exc}") from exc
+
+
+def _look_up(driver: QDMIDriver, job: JobRef) -> qdmi.Job:
+    device = _open(driver, job.device_id)
+    try:
+        return device.retrieve_job_by_id(job.vendor_job_id)
+    except _DEVICE_ERRORS as exc:
+        # DDSIM, for one, can't look jobs up: "Retrieving job: Not supported."
+        raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}: {exc}") from exc

@@ -19,7 +19,7 @@ from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import get_integration_class
-from q99_utils.integrations.sources.qdmi import QDMIIntegration
+from q99_utils.integrations.sources.qdmi import QDMIIntegration, SubmittedJobs
 
 SIMULATOR = "mqt.ddsim.default"
 # Describes an IQM chip, but can't run jobs.
@@ -77,7 +77,29 @@ class DeviceThatRefusesWith:
         raise self._error
 
 
-StubDevice = DeviceThatNumbersEveryJobOne | DeviceThatRefusesWith
+class DeviceThatLooksUpItsJobs:
+    """A stub: keeps every job it takes, and finds it again by id.
+
+    MQT has ``retrieve_job_by_id`` for this. DDSIM doesn't support it; Braket's
+    and IBM's devices do.
+    """
+
+    def __init__(self) -> None:
+        self._jobs: dict[str, SimpleNamespace] = {}
+
+    def supported_program_formats(self) -> list[qdmi.ProgramFormat]:
+        return [qdmi.ProgramFormat.QASM3]
+
+    def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
+        job = SimpleNamespace(id=str(len(self._jobs) + 1), check=lambda: qdmi.Job.Status.QUEUED)
+        self._jobs[job.id] = job
+        return job
+
+    def retrieve_job_by_id(self, job_id: str) -> SimpleNamespace:
+        return self._jobs[job_id]
+
+
+StubDevice = DeviceThatNumbersEveryJobOne | DeviceThatRefusesWith | DeviceThatLooksUpItsJobs
 
 
 class StubDriver:
@@ -223,6 +245,21 @@ async def test_a_job_cannot_be_followed_with_another_credential():
 
     with pytest.raises(ResourceNotFound):
         await stranger.get_status(job)
+
+
+async def test_after_a_restart_a_job_is_looked_up_on_its_device():
+    driver = StubDriver({"device.a": DeviceThatLooksUpItsJobs()})
+    before_the_restart = QDMIIntegration(
+        source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=driver, submitted_jobs=SubmittedJobs()
+    )
+    job = await before_the_restart.submit("device.a", BELL, shots=10)
+
+    # A new process remembers no job handles.
+    after_the_restart = QDMIIntegration(
+        source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=driver, submitted_jobs=SubmittedJobs()
+    )
+
+    assert await after_the_restart.get_status(job) is JobStatus.QUEUED
 
 
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
