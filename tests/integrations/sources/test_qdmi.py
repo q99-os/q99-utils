@@ -203,6 +203,16 @@ async def test_the_result_of_a_job_that_is_not_done_says_so(qpu):
     await qpu.cancel(job)
 
 
+async def test_a_job_can_be_followed_from_another_instance(qpu):
+    # The engine builds a new integration for every call.
+    job = await qpu.submit(SIMULATOR, BELL, shots=1000)
+    another = QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
+
+    await wait_until(another, job, JobStatus.DONE)
+
+    assert sum((await another.get_result(job)).counts.values()) == 1000
+
+
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
     # No devices at all: only our own check can refuse it.
     qpu = qpu_with(StubDriver({}))

@@ -7,7 +7,7 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
-from typing import Protocol
+from typing import ClassVar, Protocol
 
 from mqt.core import qdmi
 
@@ -59,6 +59,11 @@ _DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY = "is not done yet"
 
 @register(SourceEnum.qdmi)
 class QDMIIntegration(QPUIntegration):
+    # Live job handles, by device and vendor job id: two devices can hand out the
+    # same job id. Shared by every instance, because the engine builds a new one
+    # for each call. They don't survive a restart.
+    _jobs: ClassVar[dict[tuple[str, str], qdmi.Job]] = {}
+
     def __init__(
         self,
         source: SourceEnum,
@@ -74,9 +79,6 @@ class QDMIIntegration(QPUIntegration):
         credentials.
         """
         super().__init__(source=source, um_sdk=um_sdk, context=context)
-        # Live job handles, by device and vendor job id: two devices can hand
-        # out the same job id. They don't survive a restart.
-        self._jobs: dict[tuple[str, str], qdmi.Job] = {}
         self._driver = driver
 
     async def list_devices(self) -> list[DeviceInfo]:
