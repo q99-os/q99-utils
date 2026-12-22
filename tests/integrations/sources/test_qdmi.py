@@ -169,6 +169,15 @@ async def test_cancelling_a_finished_job_leaves_it_finished(qpu):
     assert await qpu.get_status(job) is JobStatus.DONE
 
 
+async def test_cancelling_a_failed_job_leaves_it_failed(qpu):
+    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    await wait_until(qpu, job, JobStatus.FAILED)
+
+    await qpu.cancel(job)
+
+    assert await qpu.get_status(job) is JobStatus.FAILED
+
+
 async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu):
     job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
     await qpu.cancel(job)
