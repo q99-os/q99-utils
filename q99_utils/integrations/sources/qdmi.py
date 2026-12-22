@@ -96,7 +96,10 @@ class QDMIIntegration(QPUIntegration):
 
     async def get_result(self, job: JobRef) -> JobResult:
         """The measurements of a job whose status is DONE."""
-        counts = await asyncio.to_thread(self._job(job).get_counts)
+        try:
+            counts = await asyncio.to_thread(self._job(job).get_counts)
+        except RuntimeError as exc:
+            raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} failed: it has no result.") from exc
         logger.info("Read the result of job %s on %s: %s outcomes", job.vendor_job_id, job.device_id, len(counts))
         return JobResult(counts=dict(counts))
 
