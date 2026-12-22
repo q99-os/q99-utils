@@ -213,6 +213,18 @@ async def test_a_job_can_be_followed_from_another_instance(qpu):
     assert sum((await another.get_result(job)).counts.values()) == 1000
 
 
+async def test_a_job_cannot_be_followed_with_another_credential():
+    owner = QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
+    owner.credential_id = "credential-of-company-a"
+    job = await owner.submit(SIMULATOR, BELL, shots=10)
+
+    stranger = QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
+    stranger.credential_id = "credential-of-company-b"
+
+    with pytest.raises(ResourceNotFound):
+        await stranger.get_status(job)
+
+
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
     # No devices at all: only our own check can refuse it.
     qpu = qpu_with(StubDriver({}))

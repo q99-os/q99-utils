@@ -59,10 +59,11 @@ _DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY = "is not done yet"
 
 @register(SourceEnum.qdmi)
 class QDMIIntegration(QPUIntegration):
-    # Live job handles, by device and vendor job id: two devices can hand out the
-    # same job id. Shared by every instance, because the engine builds a new one
-    # for each call. They don't survive a restart.
-    _jobs: ClassVar[dict[tuple[str, str], qdmi.Job]] = {}
+    # Live job handles, by the credential that submitted them, the device and the
+    # vendor job id: another credential mustn't see them, and two devices can
+    # hand out the same job id. Shared by every instance, because the engine
+    # builds a new one for each call. They don't survive a restart.
+    _jobs: ClassVar[dict[tuple[str | None, str, str], qdmi.Job]] = {}
 
     def __init__(
         self,
@@ -98,7 +99,7 @@ class QDMIIntegration(QPUIntegration):
             raise ValueError(f"shots must be positive, got {shots}")
         job = await asyncio.to_thread(_submit, self._driver, device_id, program, shots)
         ref = JobRef(device_id=device_id, vendor_job_id=str(job.id), shots=shots)
-        self._jobs[(ref.device_id, ref.vendor_job_id)] = job
+        self._jobs[self._key_of(ref)] = job
         logger.info("Submitted job %s to %s with %s shots", ref.vendor_job_id, device_id, shots)
         return ref
 
@@ -131,9 +132,12 @@ class QDMIIntegration(QPUIntegration):
 
     def _job(self, job: JobRef) -> qdmi.Job:
         try:
-            return self._jobs[(job.device_id, job.vendor_job_id)]
+            return self._jobs[self._key_of(job)]
         except KeyError:
             raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
+
+    def _key_of(self, job: JobRef) -> tuple[str | None, str, str]:
+        return (self.credential_id, job.device_id, job.vendor_job_id)
 
 
 def _open(driver: QDMIDriver, device_id: str) -> QDMIDevice:
