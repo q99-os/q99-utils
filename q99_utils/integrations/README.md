@@ -17,6 +17,7 @@ q99_utils/integrations/
 │   ├── context.py              IntegrationContext + IntegrationConfig
 │   ├── registry.py             @register, register_alias, create_integration
 │   ├── exceptions.py           IntegrationError, CredentialValidationError
+│   ├── qpu.py                  QPUIntegration, JobRef, JobResult — the quantum computer contract
 │   └── change_detection.py     classify_change — what changed about an indexed file
 ├── discovery.py                DiscoveredFile, ResourceNode, ChangeKind
 ├── ports/                      what the host must provide
@@ -27,7 +28,7 @@ q99_utils/integrations/
 │   ├── slack.py                greenapi.py   azure_ad.py     databricks.py
 │   ├── postgres.py             mssql.py      bigquery.py     openwells.py
 │   ├── local_files.py          bucket.py     sharepoint.py   google_drive.py
-│   └── alamo.py                google_sso.py
+│   └── alamo.py                google_sso.py qdmi.py
 └── mappers/                    query layers over a source's own schema
     ├── openwells_base.py       OpenWellsAgentMapper (the contract)
     └── openwells_edm.py        OpenWellsEDMMapper (the EDM SQL)
@@ -48,6 +49,7 @@ security layer builds user-side tokens with the same class.
 |---|---|
 | `google` | the Google Drive integration |
 | `openwells` | OpenWells on any backend other than MSSQL (SQL is transpiled at query time) |
+| `quantum` | the QDMI integration (MQT Core: quantum computers and the bundled DDSIM simulator) |
 
 `sources/` and `mappers/` are different things. A source integration is
 registered and built through `create_integration`; a mapper is not — it takes
@@ -114,8 +116,9 @@ clear error at the point of use, not at construction.
 
 ## Errors
 
-Integrations raise the framework-agnostic errors in `exceptions.py`. The host
-maps them at its edge — for FastAPI:
+Integrations raise the errors defined in `integrations/core/exceptions.py`. They
+don't depend on any web framework: turning them into HTTP responses is the
+host's job. For example, in FastAPI:
 
 ```python
 @app.exception_handler(CredentialValidationError)
@@ -125,6 +128,22 @@ async def _credential_error(request, exc):
 
 `CredentialValidationError.message` is written for end users and is safe to
 return in a response body; provider internals are logged, never included.
+
+`IntegrationError` is the parent of all the others, so catching it catches every
+one of them.
+
+| Error | What it means | What the host can do |
+|---|---|---|
+| `CredentialValidationError` | The provider checked the credentials and refused them. `message` is safe to show the user. | Ask for other credentials (usually a 422). |
+| `ResourceNotFound` | The provider says the resource doesn't exist, or not anymore. | Stop asking for it; retrying won't help (usually a 404). |
+| `AccessDenied` | The credentials work, but the provider refuses this one resource. | Its owner has to grant access. |
+| `CredentialExpired` | The user's login has expired for good. | The user has to reconnect. |
+| `AppCredentialExpired` | The provider refused the company's OAuth app, not the user's login. | An administrator has to fix the app. |
+| `IntegrationError` | Anything else that went wrong at the provider. | Depends on the cause. |
+
+A mistake by the caller, such as `shots=0`, is a plain `ValueError`: the
+provider was never contacted. Some older integrations don't follow this yet and
+still let their SDK's own errors through.
 
 ## Adding an integration
 
