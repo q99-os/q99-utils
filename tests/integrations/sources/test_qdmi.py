@@ -160,6 +160,14 @@ async def test_a_cancelled_job_ends_cancelled(qpu):
     assert await qpu.get_status(job) is JobStatus.CANCELED
 
 
+async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu):
+    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
+    await qpu.cancel(job)
+
+    with pytest.raises(IntegrationError, match=f"Job {job.vendor_job_id} on {SIMULATOR} was cancelled"):
+        await qpu.get_result(job)
+
+
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
     # No devices at all: only our own check can refuse it.
     qpu = qpu_with(StubDriver({}))
