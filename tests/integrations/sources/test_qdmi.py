@@ -168,6 +168,15 @@ async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu):
         await qpu.get_result(job)
 
 
+async def test_the_result_of_a_job_that_is_not_done_says_so(qpu):
+    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
+
+    with pytest.raises(IntegrationError, match=f"Job {job.vendor_job_id} on {SIMULATOR} is not done yet"):
+        await qpu.get_result(job)
+
+    await qpu.cancel(job)
+
+
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
     # No devices at all: only our own check can refuse it.
     qpu = qpu_with(StubDriver({}))
