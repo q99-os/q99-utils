@@ -151,9 +151,13 @@ def _describe(driver: QDMIDriver, device_id: str) -> DeviceInfo:
         id=device_id,
         name=device.name(),
         num_qubits=device.qubits_num(),
-        # Our submit always sends OpenQASM 3.
-        runnable=qdmi.ProgramFormat.QASM3 in device.supported_program_formats(),
+        runnable=_can_run_jobs(device),
     )
+
+
+def _can_run_jobs(device: QDMIDevice) -> bool:
+    # Our submit always sends OpenQASM 3. A device without it only describes a chip.
+    return qdmi.ProgramFormat.QASM3 in device.supported_program_formats()
 
 
 def _describe_all(driver: QDMIDriver) -> list[DeviceInfo]:
@@ -169,6 +173,9 @@ def _describe_all(driver: QDMIDriver) -> list[DeviceInfo]:
 
 def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdmi.Job:
     device = _open(driver, device_id)
+    # Checked first: MQT would refuse with just "Setting programs".
+    if not _can_run_jobs(device):
+        raise IntegrationError(f"QDMI device {device_id!r} only describes a chip: it can't run jobs.")
     try:
         return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
     except _DEVICE_ERRORS as exc:

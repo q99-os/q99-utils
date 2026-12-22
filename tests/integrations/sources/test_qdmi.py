@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from mqt.core import qdmi
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
@@ -51,6 +52,9 @@ class DeviceThatNumbersEveryJobOne:
     def __init__(self, counts: dict[str, int]) -> None:
         self._counts = counts
 
+    def supported_program_formats(self) -> list[qdmi.ProgramFormat]:
+        return [qdmi.ProgramFormat.QASM3]
+
     def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
         return SimpleNamespace(id="1", get_counts=lambda: self._counts)
 
@@ -58,12 +62,16 @@ class DeviceThatNumbersEveryJobOne:
 class DeviceThatRefusesWith:
     """A stub: refuses every job with the error given.
 
-    MQT turns QDMI's "invalid argument" into ValueError and "out of range" into
-    IndexError, but nothing our submit sends makes DDSIM raise either.
+    MQT refuses with RuntimeError, or with ValueError for "invalid argument" and
+    IndexError for "out of range". No installed device refuses an OpenQASM 3 job
+    from us: DDSIM takes it, and the chip-only devices are stopped before MQT.
     """
 
     def __init__(self, error: Exception) -> None:
         self._error = error
+
+    def supported_program_formats(self) -> list[qdmi.ProgramFormat]:
+        return [qdmi.ProgramFormat.QASM3]
 
     def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
         raise self._error
@@ -247,9 +255,18 @@ async def test_a_device_that_refuses_the_job_is_an_integration_error(qpu):
         await qpu.submit(CHIP_ONLY, BELL, shots=10)
 
 
+async def test_submitting_to_a_device_that_only_describes_a_chip_says_it_cannot_run_jobs(qpu):
+    with pytest.raises(IntegrationError, match=f"{CHIP_ONLY}.* can't run jobs"):
+        await qpu.submit(CHIP_ONLY, BELL, shots=10)
+
+
 @pytest.mark.parametrize(
     "refusal",
-    [ValueError("Submitting job: Invalid argument."), IndexError("Submitting job: Out of range.")],
+    [
+        RuntimeError("Setting programs"),
+        ValueError("Submitting job: Invalid argument."),
+        IndexError("Submitting job: Out of range."),
+    ],
 )
 async def test_every_kind_of_refusal_mqt_raises_is_an_integration_error(refusal):
     qpu = qpu_with(StubDriver({"device.a": DeviceThatRefusesWith(refusal)}))
