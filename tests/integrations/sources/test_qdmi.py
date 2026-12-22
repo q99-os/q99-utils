@@ -307,6 +307,47 @@ async def test_checking_a_status_logs_nothing(qpu, caplog):
     assert our_log_lines(caplog) == []
 
 
+async def test_cancelling_a_job_is_logged(qpu, caplog):
+    job = await qpu.submit(SIMULATOR, SLOW, shots=10)
+
+    with caplog.at_level(logging.INFO, logger="q99_utils"):
+        await qpu.cancel(job)
+
+    [line] = our_log_lines(caplog)
+    assert line.levelno == logging.INFO
+    assert job.vendor_job_id in line.getMessage()
+    assert SIMULATOR in line.getMessage()
+
+
+async def test_cancelling_a_job_that_has_ended_is_logged_with_how_it_ended(qpu, caplog):
+    job = await qpu.submit(SIMULATOR, BELL, shots=10)
+    await wait_until(qpu, job, JobStatus.DONE)
+
+    with caplog.at_level(logging.INFO, logger="q99_utils"):
+        await qpu.cancel(job)
+
+    [line] = our_log_lines(caplog)
+    assert line.levelno == logging.INFO
+    assert job.vendor_job_id in line.getMessage()
+    assert SIMULATOR in line.getMessage()
+    assert "DONE" in line.getMessage()
+
+
+async def test_a_failed_job_is_logged_as_a_warning_when_its_status_is_checked(qpu, caplog):
+    # A job that fails is a problem someone may need to look into, not routine.
+    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    await wait_until(qpu, job, JobStatus.FAILED)
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO, logger="q99_utils"):
+        await qpu.get_status(job)
+
+    [line] = our_log_lines(caplog)
+    assert line.levelno == logging.WARNING
+    assert job.vendor_job_id in line.getMessage()
+    assert SIMULATOR in line.getMessage()
+
+
 @pytest.mark.parametrize("device_id", ["no.such.device", CHIP_ONLY])
 async def test_a_submit_that_fails_logs_nothing(qpu, caplog, device_id):
     # The host gets the error and decides what to log.

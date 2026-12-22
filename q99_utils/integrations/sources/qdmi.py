@@ -102,6 +102,8 @@ class QDMIIntegration(QPUIntegration):
 
     async def get_status(self, job: JobRef) -> JobStatus:
         status = await asyncio.to_thread(self._job(job).check)
+        if status == qdmi.Job.Status.FAILED:
+            logger.warning("Job %s on %s failed", job.vendor_job_id, job.device_id)
         return JobStatus(status.name)
 
     async def get_result(self, job: JobRef) -> JobResult:
@@ -123,9 +125,12 @@ class QDMIIntegration(QPUIntegration):
     async def cancel(self, job: JobRef) -> None:
         live_job = self._job(job)
         # MQT refuses to cancel a job that is done or failed.
-        if await asyncio.to_thread(live_job.check) in _STATES_OF_A_JOB_THAT_HAS_ENDED:
+        status = await asyncio.to_thread(live_job.check)
+        if status in _STATES_OF_A_JOB_THAT_HAS_ENDED:
+            logger.info("Job %s on %s had already ended %s", job.vendor_job_id, job.device_id, status.name)
             return
         await asyncio.to_thread(live_job.cancel)
+        logger.info("Cancelled job %s on %s", job.vendor_job_id, job.device_id)
 
     def _job(self, job: JobRef) -> qdmi.Job:
         try:
