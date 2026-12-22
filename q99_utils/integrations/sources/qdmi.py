@@ -7,7 +7,7 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
-from typing import ClassVar, Protocol
+from typing import Protocol
 
 from mqt.core import qdmi
 
@@ -57,20 +57,41 @@ _DESCRIPTION_OF_JOBS_THAT_ENDED_WITHOUT_A_RESULT = {
 _DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY = "is not done yet"
 
 
+class SubmittedJobs:
+    """The live handles of the jobs submitted in this process, a Repository.
+
+    MQT can only be asked about a job through the handle it returned on submit.
+    A job is found only by the credential that submitted it, and by its device
+    as well as its id, because two devices can hand out the same id. The
+    handles don't survive a restart.
+    """
+
+    def __init__(self) -> None:
+        self._handles: dict[tuple[str | None, str, str], qdmi.Job] = {}
+
+    def add(self, submitted_by: str | None, job: JobRef, handle: qdmi.Job) -> None:
+        self._handles[(submitted_by, job.device_id, job.vendor_job_id)] = handle
+
+    def find(self, submitted_by: str | None, job: JobRef) -> qdmi.Job:
+        try:
+            return self._handles[(submitted_by, job.device_id, job.vendor_job_id)]
+        except KeyError:
+            raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
+
+
+# One for the whole process: the engine builds a new integration for every call.
+_JOBS_SUBMITTED_IN_THIS_PROCESS = SubmittedJobs()
+
+
 @register(SourceEnum.qdmi)
 class QDMIIntegration(QPUIntegration):
-    # Live job handles, by the credential that submitted them, the device and the
-    # vendor job id: another credential mustn't see them, and two devices can
-    # hand out the same job id. Shared by every instance, because the engine
-    # builds a new one for each call. They don't survive a restart.
-    _jobs: ClassVar[dict[tuple[str | None, str, str], qdmi.Job]] = {}
-
     def __init__(
         self,
         source: SourceEnum,
         um_sdk: UserManagerSDK,
         context: IntegrationContext | None = None,
         driver: QDMIDriver = qdmi.builtin_driver,
+        submitted_jobs: SubmittedJobs = _JOBS_SUBMITTED_IN_THIS_PROCESS,
     ) -> None:
         """``driver`` lists and opens the devices. Tests pass a stub only for cases MQT can't create.
 
@@ -78,9 +99,13 @@ class QDMIIntegration(QPUIntegration):
         MQT also has ``qdmi.open_device``, but that one starts every installed
         device, and the Braket device then waits a long time looking for AWS
         credentials.
+
+        ``submitted_jobs`` keeps the job handles. The default is shared by every
+        integration in the process, so one can follow a job another submitted.
         """
         super().__init__(source=source, um_sdk=um_sdk, context=context)
         self._driver = driver
+        self._submitted_jobs = submitted_jobs
 
     async def list_devices(self) -> list[DeviceInfo]:
         """Opens every installed device, one at a time, to describe it."""
@@ -99,7 +124,7 @@ class QDMIIntegration(QPUIntegration):
             raise ValueError(f"shots must be positive, got {shots}")
         job = await asyncio.to_thread(_submit, self._driver, device_id, program, shots)
         ref = JobRef(device_id=device_id, vendor_job_id=str(job.id), shots=shots)
-        self._jobs[self._key_of(ref)] = job
+        self._submitted_jobs.add(self.credential_id, ref, job)
         logger.info("Submitted job %s to %s with %s shots", ref.vendor_job_id, device_id, shots)
         return ref
 
@@ -131,13 +156,7 @@ class QDMIIntegration(QPUIntegration):
         await asyncio.to_thread(live_job.cancel)
 
     def _job(self, job: JobRef) -> qdmi.Job:
-        try:
-            return self._jobs[self._key_of(job)]
-        except KeyError:
-            raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
-
-    def _key_of(self, job: JobRef) -> tuple[str | None, str, str]:
-        return (self.credential_id, job.device_id, job.vendor_job_id)
+        return self._submitted_jobs.find(self.credential_id, job)
 
 
 def _open(driver: QDMIDriver, device_id: str) -> QDMIDevice:
