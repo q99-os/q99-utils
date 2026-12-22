@@ -88,9 +88,9 @@ def qpu_with(driver: StubDriver) -> QDMIIntegration:
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=driver)
 
 
-async def wait_until_done(qpu, job, timeout_s=30.0):
+async def wait_until(qpu, job, expected: JobStatus, timeout_s=30.0):
     deadline = asyncio.get_running_loop().time() + timeout_s
-    while (status := await qpu.get_status(job)) is not JobStatus.DONE:
+    while (status := await qpu.get_status(job)) is not expected:
         assert asyncio.get_running_loop().time() < deadline, f"job still {status} after {timeout_s} s"
         await asyncio.sleep(0.05)
 
@@ -123,12 +123,26 @@ def test_qdmi_is_a_quantum_computer_integration(qpu):
 
 async def test_a_bell_circuit_runs_on_the_simulator(qpu):
     job = await qpu.submit(SIMULATOR, BELL, shots=1000)
-    await wait_until_done(qpu, job)
+    await wait_until(qpu, job, JobStatus.DONE)
 
     result = await qpu.get_result(job)
 
     assert set(result.counts) <= {"00", "11"}
     assert sum(result.counts.values()) == 1000
+
+
+async def test_a_malformed_program_is_accepted_and_ends_failed(qpu):
+    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+
+    await wait_until(qpu, job, JobStatus.FAILED)
+
+
+async def test_the_result_of_a_failed_job_says_it_failed(qpu):
+    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    await wait_until(qpu, job, JobStatus.FAILED)
+
+    with pytest.raises(IntegrationError, match=f"Job {job.vendor_job_id} on {SIMULATOR} failed"):
+        await qpu.get_result(job)
 
 
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
@@ -209,7 +223,7 @@ async def test_a_submitted_job_is_logged_without_its_program(qpu, caplog):
 
 async def test_reading_a_result_is_logged(qpu, caplog):
     job = await qpu.submit(SIMULATOR, BELL, shots=10)
-    await wait_until_done(qpu, job)
+    await wait_until(qpu, job, JobStatus.DONE)
 
     with caplog.at_level(logging.INFO, logger="q99_utils"):
         result = await qpu.get_result(job)
