@@ -81,5 +81,9 @@ class QPUIntegration(SourceIntegrationInterface):
     async def get_result(self, job: JobRef) -> JobResult:
         """The measurements of a job whose status is DONE."""
 
+    @abstractmethod
+    async def cancel(self, job: JobRef) -> None:
+        """Stop the job."""
+
 
 __all__ = ["DeviceInfo", "JobRef", "JobResult", "JobStatus", "QPUIntegration"]

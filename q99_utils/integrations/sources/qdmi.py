@@ -46,6 +46,12 @@ class QDMIDriver(Protocol):
 # (ValueError) and "out of range" (IndexError).
 _DEVICE_ERRORS = (RuntimeError, ValueError, IndexError)
 
+# A job that ended this way never gets a result; in any other state it's still on its way.
+_WHY_THERE_IS_NO_RESULT = {
+    qdmi.Job.Status.FAILED: "failed",
+    qdmi.Job.Status.CANCELED: "was cancelled",
+}
+
 
 @register(SourceEnum.qdmi)
 class QDMIIntegration(QPUIntegration):
@@ -96,9 +102,18 @@ class QDMIIntegration(QPUIntegration):
 
     async def get_result(self, job: JobRef) -> JobResult:
         """The measurements of a job whose status is DONE."""
-        counts = await asyncio.to_thread(self._job(job).get_counts)
+        live_job = self._job(job)
+        try:
+            counts = await asyncio.to_thread(live_job.get_counts)
+        except RuntimeError as exc:
+            status = await asyncio.to_thread(live_job.check)
+            why = _WHY_THERE_IS_NO_RESULT.get(status, "is not done yet")
+            raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {why}: it has no result.") from exc
         logger.info("Read the result of job %s on %s: %s outcomes", job.vendor_job_id, job.device_id, len(counts))
         return JobResult(counts=dict(counts))
+
+    async def cancel(self, job: JobRef) -> None:
+        await asyncio.to_thread(self._job(job).cancel)
 
     def _job(self, job: JobRef) -> qdmi.Job:
         try:
