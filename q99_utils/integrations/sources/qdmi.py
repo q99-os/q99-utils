@@ -46,6 +46,8 @@ class QDMIDriver(Protocol):
 # (ValueError) and "out of range" (IndexError).
 _DEVICE_ERRORS = (RuntimeError, ValueError, IndexError)
 
+_ENDED = {qdmi.Job.Status.DONE, qdmi.Job.Status.FAILED, qdmi.Job.Status.CANCELED}
+
 # A job that ended this way never gets a result; in any other state it's still on its way.
 _WHY_THERE_IS_NO_RESULT = {
     qdmi.Job.Status.FAILED: "failed",
@@ -114,8 +116,8 @@ class QDMIIntegration(QPUIntegration):
 
     async def cancel(self, job: JobRef) -> None:
         live_job = self._job(job)
-        # MQT refuses to cancel a job that has already ended.
-        if await asyncio.to_thread(live_job.check) is qdmi.Job.Status.DONE:
+        # MQT refuses to cancel a job that is done or failed.
+        if await asyncio.to_thread(live_job.check) in _ENDED:
             return
         await asyncio.to_thread(live_job.cancel)
 
