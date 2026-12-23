@@ -11,12 +11,18 @@ from fastapi import status
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
-from q99_utils.integrations.app_platform.base import AppAction, AppPlatform, Consent
+from q99_utils.integrations.app_platform.base import ActionKind, AppAction, AppPlatform, Consent
 from q99_utils.integrations.app_platform.catalog import APPS, FIXED_INPUTS
 from q99_utils.integrations.core.exceptions import CredentialValidationError, IntegrationError
 
 TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 RUN_TIMEOUT = 120.0
+KINDS = {
+    "READ": ActionKind.READ,
+    "SEARCH": ActionKind.READ,
+    "WRITE": ActionKind.WRITE,
+    "DESTRUCTIVE": ActionKind.DESTRUCTIVE,
+}
 
 
 class ActivepiecesPlatform(AppPlatform):
@@ -90,7 +96,8 @@ class ActivepiecesPlatform(AppPlatform):
         piece = await self._piece(source)
         actions = []
         for name, action in piece["actions"].items():
-            actions.append(AppAction(name=name, title=action["displayName"], description=action["description"]))
+            kind = KINDS.get(action.get("classification"), ActionKind.UNKNOWN)
+            actions.append(AppAction(name, action["displayName"], action["description"], kind))
         return actions
 
     async def describe_action(self, source: str, connection: str, action: str) -> str:

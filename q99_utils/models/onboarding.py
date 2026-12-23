@@ -17,6 +17,7 @@ class OnboardingData(BaseModel):
     # Which of our model families a LiteLLM proxy serves under our names: anthropic, gemini or openai.
     model_family: str | None = Field(default=None)
     client_id: str | None = Field(default=None)
+    app_id: str | None = Field(default=None)
     tenant_id: str | None = Field(default=None)
     client_secret: str | None = Field(default=None)
     auth_mode: str | None = Field(default=None)
