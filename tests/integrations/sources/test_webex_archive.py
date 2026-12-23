@@ -55,7 +55,7 @@ def attach_client(item, client, *, preserve_pages=False):
 
 
 @pytest.mark.asyncio
-async def test_archive_uses_its_own_company_app_credentials():
+async def test_archive_uses_webex_service_credentials():
     provider = AsyncMock()
     provider.app_credentials.return_value = {
         "client_id": "current-app", "client_secret": "current-secret",
@@ -73,9 +73,9 @@ async def test_archive_uses_its_own_company_app_credentials():
 
     client = await item.client(saved)
 
-    provider.app_credentials.assert_not_awaited()
+    provider.app_credentials.assert_awaited_once_with("webex_oauth_app")
     assert (client.credentials.client_id, client.credentials.client_secret) == (
-        "old-app", "old-secret",
+        "current-app", "current-secret",
     )
 
 
@@ -93,7 +93,7 @@ async def test_connection_validates_refresh_pair_before_accepting_access_token()
 
 
 @pytest.mark.asyncio
-async def test_connection_test_refreshes_with_its_stored_company_secret(monkeypatch):
+async def test_connection_test_refreshes_with_webex_service_secret(monkeypatch):
     provider = AsyncMock()
     provider.app_credentials.return_value = {"client_id": "current-app", "client_secret": "current-secret"}
     item = WebexArchiveIntegration(
@@ -109,7 +109,7 @@ async def test_connection_test_refreshes_with_its_stored_company_secret(monkeypa
 
     def respond(request):
         if request.url.path == "/v1/access_token":
-            assert b"old-secret" in request.content
+            assert b"current-secret" in request.content
             return httpx.Response(200, json={"access_token": "new-access", "refresh_token": "new-refresh"})
         return httpx.Response(200, json={"items": []})
 
@@ -121,7 +121,7 @@ async def test_connection_test_refreshes_with_its_stored_company_secret(monkeypa
     await item.test_connection(data)
 
     assert (data.api_key, data.refresh_token) == ("new-access", "new-refresh")
-    provider.app_credentials.assert_not_awaited()
+    provider.app_credentials.assert_awaited_once_with("webex_oauth_app")
 
 
 @pytest.mark.asyncio

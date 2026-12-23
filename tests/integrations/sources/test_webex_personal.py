@@ -23,7 +23,7 @@ async def test_personal_webex_uses_company_oauth_integration():
 
     client = await integration.client(credentials)
 
-    provider.app_credentials.assert_awaited_once_with("webex_archive")
+    provider.app_credentials.assert_awaited_once_with("webex_oauth_app")
     assert client.credentials.client_id == "personal-app"
     assert client.credentials.client_secret == "personal-secret"
     assert credentials.client_id == "old-app"
