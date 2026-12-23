@@ -2,6 +2,14 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from enum import StrEnum
+
+
+class ActionKind(StrEnum):
+    READ = "read"
+    WRITE = "write"
+    DESTRUCTIVE = "destructive"
+    UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)
@@ -9,6 +17,7 @@ class AppAction:
     name: str
     title: str
     description: str
+    kind: ActionKind = ActionKind.UNKNOWN
 
 
 @dataclass(frozen=True)
