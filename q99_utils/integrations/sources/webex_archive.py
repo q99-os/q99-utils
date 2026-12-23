@@ -17,7 +17,7 @@ from q99_utils.integrations.core.exceptions import (
     AccessDenied, AppCredentialExpired, CredentialExpired, CredentialValidationError,
     IntegrationError, ResourceNotFound,
 )
-from q99_utils.integrations.discovery import ChangeKind, DiscoveredFile
+from q99_utils.integrations.discovery import ChangeKind, DiscoveredFile, ResourceNode
 from q99_utils.models import OnboardingData, PermissionTokens
 
 from q99_utils.integrations.sources.webex_client import (
@@ -53,6 +53,70 @@ def _attachment_ref(room_id: str, message_id: str, url: str) -> str:
 
 @register(SourceEnum.webex_archive)
 class WebexArchiveIntegration(SourceIntegrationInterface):
+    async def list_tree(self, path: str = "") -> tuple[list[ResourceNode], bool]:
+        """Browse spaces and meetings seen in compliance events during the last 90 days."""
+        if not path:
+            return [
+                ResourceNode(name="Spaces", path="room", node_type="folder", has_children=True),
+                ResourceNode(name="Meetings with transcripts", path="meeting", node_type="folder", has_children=True),
+            ], False
+        if path not in {"room", "meeting"}:
+            return [], False
+
+        client = await self.client()
+        now = datetime.now(timezone.utc)
+        resource = "messages" if path == "room" else "meetingTranscripts"
+        seen: dict[str, tuple[dict, str | None]] = {}
+        next_url = None
+        for _ in range(MAX_EVENT_PAGES):
+            response = await client._request(
+                "" if next_url else "/events", absolute_url=next_url,
+                params=None if next_url else {
+                    "from": (now - timedelta(days=INITIAL_EVENT_LOOKBACK_DAYS) + timedelta(minutes=5)).isoformat(),
+                    "to": now.isoformat(), "max": 100, "resource": resource, "type": "created",
+                },
+            )
+            events = response.json().get("items")
+            if not isinstance(events, list):
+                raise IntegrationError("Webex returned an invalid events page.")
+            for event in events:
+                if (event.get("resource"), event.get("type")) != (resource, "created"):
+                    continue
+                data = event.get("data") or {}
+                identifier = data.get("roomId" if path == "room" else "meetingId")
+                if identifier and (path == "meeting" or data.get("files")):
+                    seen[identifier] = (data, event.get("created"))
+            next_url = (response.links.get("next") or {}).get("url")
+            if not next_url:
+                break
+
+        nodes = []
+        for identifier, (data, created) in seen.items():
+            title = data.get("title") or data.get("meetingTitle") or identifier
+            details = {}
+            if path == "meeting" or title == identifier:
+                endpoint = "/rooms" if path == "room" else "/admin/meetings"
+                try:
+                    details = await client._json(f"{endpoint}/{quote(identifier, safe='')}")
+                    title = details.get("title") or title
+                except (ResourceNotFound, AccessDenied):
+                    pass
+            if path == "meeting":
+                date = _date(details.get("start") or data.get("start") or created)
+                day = datetime.fromtimestamp(date, timezone.utc).strftime("%Y-%m-%d") if date else None
+                host = details.get("hostEmail") or data.get("hostEmail")
+                title = " · ".join(str(part) for part in (title, day, host) if part)
+            nodes.append(ResourceNode(
+                name=str(title), path=f"{path}/{quote(identifier, safe='')}", node_type="folder",
+            ))
+        return sorted(nodes, key=lambda node: node.name.casefold()), bool(next_url)
+
+    @staticmethod
+    def _selected(reference: str, roots: list[str] | None) -> bool:
+        if roots is None:  # Connections created before the selector indexed both sources.
+            return True
+        return any(reference == root or reference.startswith(root + "/") for root in roots)
+
     def has_more_discovery_pages(self, cursors: dict | None) -> bool:
         return "webex_events_stream" in (cursors or {}) or bool((cursors or {}).get("webex_events_next"))
 
@@ -276,6 +340,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         if max_event_pages < 1:
             raise ValueError("max_event_pages must be positive.")
         client = await self.client()
+        roots = (await self.get_credentials()).root_folders
         current = await self.load_sync_cursors()
         now = datetime.now(timezone.utc)
         next_url = current.get("webex_events_next")
@@ -290,7 +355,8 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         if next_url and "webex_events_stream" not in current:
             next_url = None
         window_end = current.get("webex_events_to") or now.isoformat()
-        oldest = now - timedelta(days=INITIAL_EVENT_LOOKBACK_DAYS) + timedelta(minutes=5)
+        retention_cutoff = now - timedelta(days=INITIAL_EVENT_LOOKBACK_DAYS)
+        oldest = retention_cutoff + timedelta(minutes=5)
         saved_since = current.get("webex_events_from")
         try:
             parsed_since = datetime.fromisoformat(saved_since.replace("Z", "+00:00")) if saved_since else oldest
@@ -308,6 +374,17 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             credential_id=self.credential_id, source=str(self.source),
         ) if self.credential_id and self.context.file_store else {}
         changes: list[DiscoveredFile] = []
+        for ref, previous in known.items():
+            too_old = previous.source_modified_at is not None and previous.source_modified_at < int(retention_cutoff.timestamp())
+            if too_old or not self._selected(ref, roots):
+                changes.append(DiscoveredFile(
+                    name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED,
+                ))
+        known = {
+            ref: previous for ref, previous in known.items()
+            if self._selected(ref, roots)
+            and (previous.source_modified_at is None or previous.source_modified_at >= int(retention_cutoff.timestamp()))
+        }
         skipped: Counter[str] = Counter(current.get("webex_skipped") or {}) if resuming_window else Counter()
         room_acl: dict[str, list[str]] = {}
         deleted_message_prefixes: set[str] = set(current.get("webex_deleted_messages") or [])
@@ -338,7 +415,9 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 if kind != (resource, event_type):
                     continue
                 if kind == ("messages", "created"):
-                    changes.extend(await self._created_message(event, client, known, acl, skipped))
+                    room_id = data.get("roomId")
+                    if room_id and self._selected(f"room/{quote(room_id, safe='')}", roots):
+                        changes.extend(await self._created_message(event, client, known, acl, skipped))
                 elif kind == ("messages", "deleted"):
                     message_id, room_id = data.get("id"), data.get("roomId")
                     if not (message_id and room_id):
@@ -350,9 +429,11 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                         for ref in known if ref.startswith(prefix)
                     )
                 elif kind == ("meetingTranscripts", "created"):
-                    transcript = await self._created_transcript(event, client, known, skipped)
-                    if transcript:
-                        changes.append(transcript)
+                    meeting_id = data.get("meetingId")
+                    if meeting_id and self._selected(f"meeting/{quote(meeting_id, safe='')}", roots):
+                        transcript = await self._created_transcript(event, client, known, skipped)
+                        if transcript:
+                            changes.append(transcript)
             next_url = (response.links.get("next") or {}).get("url")
             if not next_url:
                 stream_index += 1

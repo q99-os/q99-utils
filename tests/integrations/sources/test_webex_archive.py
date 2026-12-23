@@ -22,6 +22,11 @@ def integration(known=None):
         context=IntegrationContext(file_store=store),
     )
     item.credential_id = "company-credential"
+    item.get_credentials = AsyncMock(return_value=OnboardingData(
+        source=SourceEnum.webex_archive,
+        integration_type=IntegrationTypeEnum.file_system,
+        root_folders=["room", "meeting"],
+    ))
     item.load_sync_cursors = AsyncMock(return_value={})
     return item
 
@@ -52,6 +57,76 @@ def attach_client(item, client, *, preserve_pages=False):
 
         client._request = AsyncMock(side_effect=request)
     item.client = AsyncMock(return_value=client)
+
+
+@pytest.mark.asyncio
+async def test_archive_tree_groups_recent_spaces_and_meetings():
+    item = integration()
+    client = AsyncMock()
+
+    async def request(path, *, params=None, absolute_url=None):
+        if params["resource"] == "messages":
+            return page([{
+                "resource": "messages", "type": "created",
+                "data": {"roomId": "space-1", "files": ["https://webexapis.com/v1/contents/one"]},
+            }])
+        return page([{
+            "resource": "meetingTranscripts", "type": "created",
+            "created": "2026-12-20T15:00:00Z",
+            "data": {"meetingId": "meeting-1", "hostEmail": "host@example.com"},
+        }])
+
+    client._request.side_effect = request
+    client._json.side_effect = lambda path: (
+        {"title": "Operations"} if path.startswith("/rooms/") else
+        {"title": "Weekly review", "start": "2026-12-20T14:00:00Z", "hostEmail": "host@example.com"}
+    )
+    item.client = AsyncMock(return_value=client)
+
+    groups, _ = await item.list_tree()
+    spaces, _ = await item.list_tree("room")
+    meetings, _ = await item.list_tree("meeting")
+
+    assert [group.path for group in groups] == ["room", "meeting"]
+    assert [(space.path, space.name) for space in spaces] == [("room/space-1", "Operations")]
+    assert [(meeting.path, meeting.name) for meeting in meetings] == [
+        ("meeting/meeting-1", "Weekly review · 2026-12-20 · host@example.com"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_deselected_and_older_webex_content_is_removed():
+    now = datetime.now(timezone.utc)
+    known = {
+        "room/old/message/one/attachment/file": IndexedFile(int((now - timedelta(days=91)).timestamp()), None, []),
+        "room/other/message/two/attachment/file": IndexedFile(int(now.timestamp()), None, []),
+    }
+    item = integration(known)
+    item.get_credentials.return_value.root_folders = ["room/old"]
+    client = AsyncMock()
+    client._request.return_value = page([])
+    item.client = AsyncMock(return_value=client)
+
+    changes, _ = await item.files_discovery()
+
+    assert {change.reference for change in changes if change.change_kind == "removed"} == set(known)
+
+
+@pytest.mark.asyncio
+async def test_unselected_event_never_downloads_content():
+    item = integration()
+    item.get_credentials.return_value.root_folders = ["room/allowed"]
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "messages", "type": "created",
+        "data": {"id": "message-1", "roomId": "blocked", "files": ["https://webexapis.com/v1/contents/one"]},
+    }])
+    attach_client(item, client)
+
+    changes, _ = await item.files_discovery()
+
+    assert changes == []
+    client._json.assert_not_awaited()
 
 
 @pytest.mark.asyncio
