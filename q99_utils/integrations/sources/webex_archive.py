@@ -84,7 +84,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                     continue
                 data = event.get("data") or {}
                 identifier = data.get("roomId" if path == "room" else "meetingId")
-                if identifier and (path == "meeting" or data.get("files")):
+                if isinstance(identifier, str) and identifier and (path == "meeting" or data.get("files")):
                     seen[identifier] = (data, event.get("created"))
             next_url = (response.links.get("next") or {}).get("url")
             if not next_url:
