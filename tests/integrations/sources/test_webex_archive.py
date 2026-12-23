@@ -32,6 +32,12 @@ def integration(known=None):
 
 
 def page(items, next_url=None):
+    # Existing fixtures describe group spaces unless a test names a direct room.
+    items = [
+        {**item, "data": {"roomType": "group", **item["data"]}}
+        if item.get("resource") == "messages" and item.get("type") == "created" and isinstance(item.get("data"), dict)
+        else item for item in items
+    ]
     headers = {"Link": f'<{next_url}>; rel="next"'} if next_url else {}
     return httpx.Response(200, json={"items": items}, headers=headers)
 
@@ -78,7 +84,7 @@ async def test_archive_tree_groups_recent_spaces_and_meetings():
 
     client._request.side_effect = request
     client._json.side_effect = lambda path: (
-        {"title": "Operations"} if path.startswith("/rooms/") else
+        {"title": "Operations", "type": "group"} if path.startswith("/rooms/") else
         {"title": "Weekly review", "start": "2026-12-20T14:00:00Z", "hostEmail": "host@example.com"}
     )
     item.client = AsyncMock(return_value=client)
@@ -92,6 +98,43 @@ async def test_archive_tree_groups_recent_spaces_and_meetings():
     assert [(meeting.path, meeting.name) for meeting in meetings] == [
         ("meeting/meeting-1", "Weekly review · 2026-12-20 · host@example.com"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_direct_messages_are_not_offered_or_indexed_with_all_spaces_selected():
+    item = integration()
+    client = AsyncMock()
+    direct = {
+        "resource": "messages", "type": "created",
+        "data": {"id": "dm-1", "roomId": "direct-1", "roomType": "direct",
+                 "files": ["https://webexapis.com/v1/contents/private"]},
+    }
+    client._request.return_value = page([direct])
+    attach_client(item, client)
+
+    spaces, _ = await item.list_tree("room")
+    found, _ = await item.files_discovery()
+
+    assert spaces == []
+    assert found == []
+    client.file_details.assert_not_awaited()
+    client._json.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_previously_indexed_direct_message_is_removed_on_next_sync():
+    ref = "room/direct-1/message/dm-1/attachment/private"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("alice@example.com")])})
+    client = AsyncMock()
+    client._request.return_value = page([])
+    client._json.return_value = {"type": "direct"}
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [(entry.reference, entry.change_kind) for entry in found] == [(ref, "removed")]
+    client._json.assert_awaited_once_with("/rooms/direct-1")
+    client.file_details.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -363,12 +406,13 @@ async def test_text_only_message_edit_keeps_attachment_without_extra_get():
     client._request.side_effect = [page([
         {"resource": "messages", "type": "updated", "data": {"id": "m1", "roomId": "r1"}},
     ]), page([])]
+    client._json.return_value = {"type": "group"}
     attach_client(item, client)
 
     found, _ = await item.files_discovery()
 
     assert found == []
-    client._json.assert_not_awaited()
+    client._json.assert_awaited_once_with("/rooms/r1")
 
 
 @pytest.mark.asyncio
@@ -498,6 +542,7 @@ async def test_transient_membership_failure_does_not_change_permissions():
     item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("alice@example.com")])})
     client = AsyncMock()
     client._request.side_effect = [page([]), IntegrationError("Webex request failed (429).")]
+    client._json.return_value = {"type": "group"}
     attach_client(item, client)
 
     with pytest.raises(IntegrationError, match="429"):
@@ -534,6 +579,7 @@ async def test_membership_removal_updates_permissions_without_waiting_for_its_ev
         page([]),
         page([]),
     ]
+    client._json.return_value = {"type": "group"}
     attach_client(item, client)
     found, _ = await item.files_discovery()
     assert len(found) == 1

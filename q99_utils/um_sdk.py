@@ -236,6 +236,11 @@ class UserManagerSDK:
         }
 
         return await self._request(method="POST", url=interaction_url, json=payload)
+
+    async def add_interaction_attachment(self, interaction_id: str, attachment: dict):
+        """Make a chat tool's stored file available to later turns in this conversation."""
+        url = f"{USER_MANAGER_URL}/v1/interaction/{interaction_id}/attachment/"
+        return await self._request(method="POST", url=url, json={"attachment": attachment})
         
     async def add_interaction(self,
                             message:UMMessage,

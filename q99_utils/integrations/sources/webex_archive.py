@@ -92,15 +92,20 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
 
         nodes = []
         for identifier, (data, created) in seen.items():
+            if path == "room" and data.get("roomType") == "direct":
+                continue
             title = data.get("title") or data.get("meetingTitle") or identifier
             details = {}
-            if path == "meeting" or title == identifier:
+            if path == "meeting" or title == identifier or (path == "room" and data.get("roomType") != "group"):
                 endpoint = "/rooms" if path == "room" else "/admin/meetings"
                 try:
                     details = await client._json(f"{endpoint}/{quote(identifier, safe='')}")
                     title = details.get("title") or title
                 except (ResourceNotFound, AccessDenied):
-                    pass
+                    if path == "room" and data.get("roomType") != "group":
+                        continue
+            if path == "room" and data.get("roomType") != "group" and details.get("type") != "group":
+                continue
             if path == "meeting":
                 date = _date(details.get("start") or data.get("start") or created)
                 day = datetime.fromtimestamp(date, timezone.utc).strftime("%Y-%m-%d") if date else None
@@ -165,6 +170,17 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             return sorted(tokens) or [UNMAPPED]
         except ResourceNotFound:
             return [UNMAPPED]
+
+    @staticmethod
+    async def _is_group_room(client: WebexClient, room_id: str, room_type: str | None = None) -> bool:
+        """Only group spaces are eligible; missing event type must be checked with Webex."""
+        if room_type in {"group", "direct"}:
+            return room_type == "group"
+        try:
+            details = await client._json(f"/rooms/{quote(room_id, safe='')}")
+        except (ResourceNotFound, AccessDenied):
+            return False
+        return details.get("type") == "group"
 
     async def _transcript_text(self, client: WebexClient, meeting_id: str, transcript_id: str) -> str | None:
         url = (
@@ -387,12 +403,18 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         }
         skipped: Counter[str] = Counter(current.get("webex_skipped") or {}) if resuming_window else Counter()
         room_acl: dict[str, list[str]] = {}
+        group_rooms: dict[str, bool] = {}
         deleted_message_prefixes: set[str] = set(current.get("webex_deleted_messages") or [])
 
         async def acl(room_id: str) -> list[str]:
             if room_id not in room_acl:
                 room_acl[room_id] = await self._room_permissions(client, room_id)
             return room_acl[room_id]
+
+        async def group_room(room_id: str, room_type: str | None = None) -> bool:
+            if room_id not in group_rooms:
+                group_rooms[room_id] = await self._is_group_room(client, room_id, room_type)
+            return group_rooms[room_id]
 
         pages = 0
         while pages < max_event_pages and stream_index < len(EVENT_STREAMS):
@@ -416,7 +438,8 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                     continue
                 if kind == ("messages", "created"):
                     room_id = data.get("roomId")
-                    if room_id and self._selected(f"room/{quote(room_id, safe='')}", roots):
+                    if (room_id and self._selected(f"room/{quote(room_id, safe='')}", roots)
+                            and await group_room(room_id, data.get("roomType"))):
                         changes.extend(await self._created_message(event, client, known, acl, skipped))
                 elif kind == ("messages", "deleted"):
                     message_id, room_id = data.get("id"), data.get("roomId")
@@ -492,6 +515,11 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 if not ref.startswith("room/"):
                     continue
                 room_id = unquote(ref.split("/", 2)[1])
+                if not await group_room(room_id):
+                    changes.append(DiscoveredFile(
+                        name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED,
+                    ))
+                    continue
                 permissions = await acl(room_id)
                 if previous.permissions != permissions:
                     changes.append(DiscoveredFile(
