@@ -119,5 +119,5 @@ def test_a_source_that_brings_its_own_credentials_has_no_app():
     from q99_utils.integrations.core import app_source_for
 
     assert app_source_for("azure_ad") is None
-    assert app_source_for("slack") is None
+    assert str(app_source_for("slack")) == "slack_oauth_app"
     assert app_source_for("not_a_source") is None
