@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from q99_utils.integrations.app_platform import activepieces, connection_id
+from q99_utils.integrations.app_platform import ActionKind, activepieces, connection_id
 from q99_utils.integrations.app_platform.activepieces import ActivepiecesPlatform
 from q99_utils.integrations.core.exceptions import CredentialValidationError, IntegrationError
 
@@ -146,6 +146,22 @@ async def test_an_expired_session_signs_in_again_once(install, platform):
 
     assert len(sign_ins) == 2
     assert [(a.name, a.title) for a in actions] == [("top", "Top")]
+
+
+async def test_each_action_says_what_it_does_to_the_data(install, platform):
+    classified = {"get": "READ", "find": "SEARCH", "create": "WRITE", "delete": "DESTRUCTIVE", "new": "SOMETHING_ELSE"}
+    listed = {name: {"displayName": name, "description": "", "classification": kind} for name, kind in classified.items()}
+    listed["bare"] = {"displayName": "bare", "description": ""}
+
+    def handler(request):
+        return httpx.Response(200, json=SESSION if request.url.path.endswith("/sign-in") else piece(None, listed))
+
+    install(handler)
+
+    assert {action.name: action.kind for action in await platform.list_actions("jira_cloud")} == {
+        "get": ActionKind.READ, "find": ActionKind.READ, "create": ActionKind.WRITE,
+        "delete": ActionKind.DESTRUCTIVE, "new": ActionKind.UNKNOWN, "bare": ActionKind.UNKNOWN,
+    }
 
 
 async def test_rejected_credentials_do_not_echo_the_secret(install, platform):
