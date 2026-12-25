@@ -1254,7 +1254,15 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
                 geo_offset_east,
                 geo_offset_north,
                 slot_ew,
-                slot_ns
+                slot_ns,
+                CASE
+                    WHEN well_id IN (SELECT well_id FROM DM_EVENT WHERE well_id IS NOT NULL) THEN 0
+                    WHEN well_id IN (
+                        SELECT well_id FROM CD_DEFINITIVE_SURVEY_HEADER
+                        WHERE phase IN ('PLAN', 'ACTUAL') AND well_id IS NOT NULL
+                    ) THEN 0
+                    ELSE 1
+                END AS is_prototype
             FROM CD_WELL_SOURCE
             WHERE COALESCE(
                 NULLIF(LTRIM(RTRIM(well_common_name)), ''),
