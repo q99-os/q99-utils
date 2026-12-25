@@ -492,13 +492,21 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
                 cac.approximate_weight,
                 cac.grade,
                 cac.connection_name,
-                cac.md_top,
-                cac.md_base
+                cac.md_top - CASE
+                    WHEN ca.md_assembly_top IS NULL AND ca.md_assembly_base IS NULL THEN COALESCE(ws.water_depth, 0)
+                    ELSE 0
+                END AS md_top,
+                cac.md_base - CASE
+                    WHEN ca.md_assembly_top IS NULL AND ca.md_assembly_base IS NULL THEN COALESCE(ws.water_depth, 0)
+                    ELSE 0
+                END AS md_base
             FROM CD_ASSEMBLY ca
             INNER JOIN CD_ASSEMBLY_COMP cac
                 ON cac.well_id = ca.well_id
                 AND cac.wellbore_id = ca.wellbore_id
                 AND cac.assembly_id = ca.assembly_id
+            LEFT JOIN CD_WELL_SOURCE ws
+                ON ws.well_id = ca.well_id
             WHERE
                 ca.well_id = ?
                 AND ca.string_type = 'Casing'
