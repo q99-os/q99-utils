@@ -371,10 +371,6 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/report/"
         return await self._request(method="POST", url=url, json=report)
 
-    async def fetch_idp_role(self, email: str):
-        url = f"{USER_MANAGER_URL}/v1/invitation/fetch-idp-role/"
-        return await self._request(method="POST", url=url, json={"email": email})
-    
     async def ping_credentials(self, service: str | None = None):
         ping_url = f"{USER_MANAGER_URL}/v1/credentials/ping/"
         params = {"service": service} if service else None
