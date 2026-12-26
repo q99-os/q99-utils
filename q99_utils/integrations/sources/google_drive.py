@@ -8,6 +8,7 @@ import io
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from fastapi import status
 from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -272,7 +273,7 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                     credentials=credentials,
                 )
 
-        if new_roots or not stored_token or token_expired:
+        if not stored_token or token_expired:
             if self.credential_id:
                 try:
                     result = await asyncio.to_thread(
@@ -393,7 +394,7 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                         break
 
                 except HttpError as e:
-                    if e.resp.status == 404:
+                    if e.resp.status == status.HTTP_404_NOT_FOUND:
                         raise ValueError(f"Folder not found: {folder_id}") from e
                     raise
 
@@ -412,12 +413,13 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
         """Incremental discovery using Drive Changes API.
 
         Paginates through all changes since *page_token* and returns the new
-        page token to store for the next run.
+        page token to store for the next run, or None when a file's folder could not be
+        read: the next run goes over the same changes again.
 
         Root scoping walks the parent chain of each changed file using a shared
         cache, so each folder id is resolved at most once per run.
         """
-        parent_cache: Dict[str, List[str]] = {}
+        parent_cache: Dict[str, List[str] | HttpError] = {}
 
         def _matching_root_selector(parents: List[str]) -> Optional[str]:
             """Return the configured selector for the root this file lives under.
@@ -444,14 +446,17 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                             fileId=fid, fields="parents", supportsAllDrives=True
                         ).execute()
                         parent_cache[fid] = meta.get("parents") or []
-                    except Exception:
-                        parent_cache[fid] = []
+                    except HttpError as e:
+                        parent_cache[fid] = [] if e.resp.status == status.HTTP_404_NOT_FOUND else e
+                if isinstance(parent_cache[fid], HttpError):
+                    raise parent_cache[fid]
                 to_check.extend(parent_cache[fid])
             return None
 
         refs_by_file_id = references_by_file_id(ingested_refs)
 
         new_token: Optional[str] = None
+        unresolved = False
         fields = (
             "nextPageToken,newStartPageToken,"
             "changes(removed,fileId,file(id,name,mimeType,size,modifiedTime,md5Checksum,parents,driveId,"
@@ -468,13 +473,9 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                     supportsAllDrives=True,
                 ).execute()
             except HttpError as e:
-                if e.resp.status == 410:
+                if e.resp.status == status.HTTP_410_GONE:
                     raise ChangesTokenExpired() from e
-                logger.warning("[GoogleDriveIntegration] Changes API error", exc_info=True)
-                break
-            except Exception:
-                logger.warning("[GoogleDriveIntegration] Changes API error", exc_info=True)
-                break
+                raise
 
             for change in result.get("changes", []):
                 if change.get("removed"):
@@ -501,7 +502,12 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                 file_id = file["id"]
                 parents = file.get("parents") or []
 
-                selector = _matching_root_selector(parents)
+                try:
+                    selector = _matching_root_selector(parents)
+                except HttpError:
+                    logger.warning(f"[GoogleDriveIntegration] folder lookup failed for {file_id}", exc_info=True)
+                    unresolved = True
+                    continue
                 if selector is None:
                     d_files.extend(removals(refs_by_file_id.get(file_id, [])))
                     continue
@@ -577,7 +583,7 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
             page_token = result.get("nextPageToken")
             new_token = result.get("newStartPageToken") or new_token
 
-        return new_token
+        return None if unresolved else new_token
 
     # Folder resolution
 
@@ -649,7 +655,7 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                 ).execute()
             )
         except HttpError as exc:
-            if exc.resp.status == 404:
+            if exc.resp.status == status.HTTP_404_NOT_FOUND:
                 raise ValueError(f"'{selector}' is neither a folder under My Drive root nor a folder ID") from exc
             raise
         if meta.get("mimeType") != FOLDER_MIME:
