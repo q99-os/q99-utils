@@ -368,3 +368,22 @@ async def test_onboarded_bucket_name_comes_from_the_credential_url():
     await integration._load_external_config()
 
     assert integration.bucket_name == "customer-bucket"
+
+
+async def test_a_credential_that_cannot_be_read_is_an_error_and_is_read_again():
+    class BrokenOnce(FakeUserManagerSDK):
+        failed = False
+
+        async def get_credential(self, *args, **kwargs):
+            if not self.failed:
+                self.failed = True
+                raise ConnectionError("User Manager is down")
+            return await super().get_credential(*args, **kwargs)
+
+    integration = _integration(sdk=BrokenOnce(source=SourceEnum.s3, url="customer-bucket"))
+
+    with pytest.raises(ConnectionError):
+        await integration._load_external_config()
+    await integration._load_external_config()
+
+    assert integration.bucket_name == "customer-bucket"

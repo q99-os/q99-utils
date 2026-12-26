@@ -82,25 +82,22 @@ class BucketIntegration(SourceIntegrationInterface):
         """
         if self._external_loaded:
             return
-        self._external_loaded = True
 
-        try:
-            if str(self.source) == str(self.config.managed_bucket_source):
-                provider = self.context.managed_bucket
-                cached = await provider.managed_bucket() if provider else None
-                if cached:
-                    self.cloud_provider = cached.cloud_provider
-                    self.bucket_name = cached.bucket_name
-                    self._external_creds = dict(cached.storage_creds)
-                else:
-                    logger.debug("[BucketIntegration] No cached managed bucket.")
+        if str(self.source) == str(self.config.managed_bucket_source):
+            provider = self.context.managed_bucket
+            cached = await provider.managed_bucket() if provider else None
+            if cached:
+                self.cloud_provider = cached.cloud_provider
+                self.bucket_name = cached.bucket_name
+                self._external_creds = dict(cached.storage_creds)
             else:
-                creds = await super().get_credentials()
-                if getattr(creds, "url", None):
-                    self.bucket_name = str(creds.url)
-                self._extract_provider_creds_from_onboarding(creds)
-        except Exception as e:
-            logger.debug(f"[BucketIntegration] No external credentials for source={self.source}: {e}")
+                logger.debug("[BucketIntegration] No cached managed bucket.")
+        elif self.credential_id:
+            creds = await super().get_credentials()
+            if getattr(creds, "url", None):
+                self.bucket_name = str(creds.url)
+            self._extract_provider_creds_from_onboarding(creds)
+        self._external_loaded = True
 
     def _extract_provider_creds_from_onboarding(self, creds):
         if self.cloud_provider == AWS:
