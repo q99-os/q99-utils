@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import io
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import status
@@ -217,8 +217,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                     ingested_refs=ingested_refs,
                     ingested_hashes=ingested_hashes,
                     max_file_size_mb=max_file_size_mb,
-                    latest_created_at=0,
-                    credentials=credentials,
                 )
 
         token_expired = False
@@ -265,8 +263,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                     ingested_refs=ingested_refs,
                     ingested_hashes=ingested_hashes,
                     max_file_size_mb=max_file_size_mb,
-                    latest_created_at=0,
-                    credentials=credentials,
                 )
 
         if not stored_token or token_expired:
@@ -284,6 +280,71 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
         return d_files, cursors_local
 
+    def _add_if_changed(
+        self,
+        item: dict,
+        reference: str,
+        d_files: List[DiscoveredFile],
+        ingested_refs: Dict[str, Tuple[Optional[int], Optional[str], List[str]]],
+        refs_by_file_id: Dict[str, List[str]],
+        ingested_hashes: set,
+        max_file_size_mb: int,
+        service=None,
+    ) -> None:
+        file_size = int(item.get("size", 0))
+        if file_size > max_file_size_mb * 1024 * 1024:
+            return
+
+        content_hash = item.get("md5Checksum")
+        modified = item.get("modifiedTime")
+        source_modified_at = int(datetime.fromisoformat(modified).timestamp()) if modified else None
+        source_perms = self._extract_permissions(item)
+
+        found = identify_change(
+            reference=reference,
+            file_id=item["id"],
+            ingested_refs=ingested_refs,
+            refs_by_file_id=refs_by_file_id,
+            ingested_hashes=ingested_hashes,
+            content_hash=content_hash,
+            source_modified_at=source_modified_at,
+            source_perms=source_perms,
+            perm_change_wins=_is_google_native(item.get("mimeType")),
+        )
+        d_files.extend(removals(found.stale_references))
+        change_kind = found.change_kind
+        if change_kind is None:
+            if service is None or reference not in ingested_refs:
+                return
+            try:
+                fresh = service.files().get(
+                    fileId=item["id"],
+                    fields="permissions(type,role,emailAddress,domain)",
+                    supportsAllDrives=True,
+                ).execute()
+            except Exception:
+                logger.warning(f"[GoogleDriveIntegration] permissions refresh failed for {item['id']}", exc_info=True)
+                return
+            source_perms = self._extract_permissions(fresh)
+            if sorted(source_perms) == sorted(ingested_refs[reference][2] or []):
+                return
+            change_kind = ChangeKind.PERMISSIONS_CHANGED
+
+        if content_hash and change_kind != ChangeKind.PERMISSIONS_CHANGED:
+            ingested_hashes.add(content_hash)
+
+        d_files.append(DiscoveredFile(
+            name=item["name"],
+            reference=reference,
+            permissions=source_perms,
+            content_hash=content_hash,
+            file_size=file_size,
+            mime_type=item.get("mimeType"),
+            source_modified_at=source_modified_at,
+            change_kind=change_kind,
+            previous_reference=found.previous_reference,
+        ))
+
     def _discover_folder_recursive(
         self,
         service,
@@ -293,17 +354,11 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
         ingested_refs: Dict[str, Tuple[Optional[int], Optional[str], List[str]]],
         ingested_hashes: set,
         max_file_size_mb: int,
-        latest_created_at: int,
-        credentials: OnboardingData,
     ):
         refs_by_file_id = references_by_file_id(ingested_refs)
 
         def get_files_recursive(folder_id: str):
-            nonlocal d_files
-
-            latest_iso = datetime.fromtimestamp(latest_created_at, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-
-            query = f"'{folder_id}' in parents and trashed=false and createdTime > '{latest_iso}'"
+            query = f"'{folder_id}' in parents and trashed=false"
             fields = (
                 "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,md5Checksum,parents,"
                 "permissions(type,role,emailAddress,domain))"
@@ -337,53 +392,8 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
                         reference = f"{root_selector}/{item['id']}" if root_selector else item["id"]
 
-                        file_size = int(item.get("size", 0))
-                        if file_size > max_file_size_mb * 1024 * 1024:
-                            continue
-
-                        content_hash = item.get("md5Checksum")
-
-                        source_modified_at = None
-                        modified_str = item.get("modifiedTime")
-                        if modified_str:
-                            source_modified_at = int(
-                                datetime.fromisoformat(
-                                    modified_str.replace("Z", "+00:00")
-                                ).timestamp()
-                            )
-
-                        source_perms = self._extract_permissions(item)
-                        is_native_doc = _is_google_native(item_mime)
-
-                        found = identify_change(
-                            reference=reference,
-                            file_id=item["id"],
-                            ingested_refs=ingested_refs,
-                            refs_by_file_id=refs_by_file_id,
-                            ingested_hashes=ingested_hashes,
-                            content_hash=content_hash,
-                            source_modified_at=source_modified_at,
-                            source_perms=source_perms,
-                            perm_change_wins=is_native_doc,
-                        )
-                        d_files.extend(removals(found.stale_references))
-                        if found.change_kind is None:
-                            continue
-
-                        if content_hash and found.change_kind != ChangeKind.PERMISSIONS_CHANGED:
-                            ingested_hashes.add(content_hash)
-
-                        d_files.append(DiscoveredFile(
-                            name=item["name"],
-                            reference=reference,
-                            permissions=source_perms,
-                            content_hash=content_hash,
-                            file_size=file_size,
-                            mime_type=item.get("mimeType"),
-                            source_modified_at=source_modified_at,
-                            change_kind=found.change_kind,
-                            previous_reference=found.previous_reference,
-                        ))
+                        self._add_if_changed(item, reference, d_files, ingested_refs, refs_by_file_id,
+                                             ingested_hashes, max_file_size_mb)
 
                     next_page_token = result.get("nextPageToken")
                     if not next_page_token:
@@ -455,7 +465,7 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
         unresolved = False
         fields = (
             "nextPageToken,newStartPageToken,"
-            "changes(removed,fileId,file(id,name,mimeType,size,modifiedTime,md5Checksum,parents,driveId,"
+            "changes(removed,fileId,file(id,name,trashed,mimeType,size,modifiedTime,md5Checksum,parents,driveId,"
             "permissions(type,role,emailAddress,domain)))"
         )
 
@@ -474,14 +484,11 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                 raise
 
             for change in result.get("changes", []):
-                if change.get("removed"):
-                    removed_id = change.get("fileId")
-                    if not removed_id:
-                        continue
-                    d_files.extend(removals(refs_by_file_id.get(removed_id, [])))
+                file = change.get("file") or {}
+                if change.get("removed") or file.get("trashed"):
+                    d_files.extend(removals(refs_by_file_id.get(change.get("fileId"), [])))
                     continue
 
-                file = change.get("file")
                 if not file:
                     continue
                 if file.get("mimeType") == FOLDER_MIME:
@@ -510,71 +517,8 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
                 reference = f"{selector}/{file_id}" if selector else file_id
 
-                file_size = int(file.get("size", 0))
-                if file_size > max_file_size_mb * 1024 * 1024:
-                    continue
-
-                content_hash = file.get("md5Checksum")
-
-                source_modified_at = None
-                modified_str = file.get("modifiedTime")
-                if modified_str:
-                    source_modified_at = int(
-                        datetime.fromisoformat(modified_str.replace("Z", "+00:00")).timestamp()
-                    )
-
-                source_perms = self._extract_permissions(file)
-                is_native_doc = _is_google_native(change_mime)
-
-                found = identify_change(
-                    reference=reference,
-                    file_id=file_id,
-                    ingested_refs=ingested_refs,
-                    refs_by_file_id=refs_by_file_id,
-                    ingested_hashes=ingested_hashes,
-                    content_hash=content_hash,
-                    source_modified_at=source_modified_at,
-                    source_perms=source_perms,
-                    perm_change_wins=is_native_doc,
-                )
-                d_files.extend(removals(found.stale_references))
-                change_kind = found.change_kind
-                if change_kind is None:
-                    if reference not in ingested_refs:
-                        continue
-                    stored_perms = ingested_refs[reference][2]
-                    try:
-                        fresh = service.files().get(
-                            fileId=file_id,
-                            fields="permissions(type,role,emailAddress,domain)",
-                            supportsAllDrives=True,
-                        ).execute()
-                    except Exception:
-                        logger.warning(
-                            f"[GoogleDriveIntegration] permissions refresh failed for {file_id}",
-                            exc_info=True,
-                        )
-                        continue
-                    fresh_perms = self._extract_permissions(fresh)
-                    if sorted(fresh_perms) == sorted(stored_perms or []):
-                        continue
-                    source_perms = fresh_perms
-                    change_kind = ChangeKind.PERMISSIONS_CHANGED
-
-                if content_hash and change_kind != ChangeKind.PERMISSIONS_CHANGED:
-                    ingested_hashes.add(content_hash)
-
-                d_files.append(DiscoveredFile(
-                    name=file["name"],
-                    reference=reference,
-                    permissions=source_perms,
-                    content_hash=content_hash,
-                    file_size=file_size,
-                    mime_type=file.get("mimeType"),
-                    source_modified_at=source_modified_at,
-                    change_kind=change_kind,
-                    previous_reference=found.previous_reference,
-                ))
+                self._add_if_changed(file, reference, d_files, ingested_refs, refs_by_file_id,
+                                     ingested_hashes, max_file_size_mb, service=service)
 
             page_token = result.get("nextPageToken")
             new_token = result.get("newStartPageToken") or new_token

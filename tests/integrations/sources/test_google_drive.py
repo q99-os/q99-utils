@@ -108,6 +108,13 @@ async def test_a_file_outside_the_roots_is_removed(monkeypatch, folder):
     assert token == "next"
 
 
+async def test_a_file_in_the_bin_is_removed(monkeypatch):
+    binned = change("moved", ROOT)
+    binned["file"]["trashed"] = True
+    found, _, _ = await sync(monkeypatch, {}, [{"changes": [binned], "newStartPageToken": "next"}])
+    assert found == [(ChangeKind.REMOVED, f"{ROOT}/moved")]
+
+
 async def test_a_file_under_a_root_is_updated(monkeypatch):
     page = {"changes": [change("moved", "sub")], "newStartPageToken": "next"}
 
