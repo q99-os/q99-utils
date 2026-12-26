@@ -6,10 +6,9 @@ import asyncio
 import base64
 import io
 import mimetypes
-import os
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
@@ -114,24 +113,30 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         return sorted(tokens)
 
+    @staticmethod
+    def _may_pass(error: Exception) -> bool:
+        if isinstance(error, httpx.HTTPStatusError):
+            code = error.response.status_code
+            return code == status.HTTP_429_TOO_MANY_REQUESTS or code >= status.HTTP_500_INTERNAL_SERVER_ERROR
+        return isinstance(error, httpx.TransportError)
+
     async def _resolve_group_names(
-        self, client: httpx.AsyncClient, headers: dict, group_id: str
-    ) -> List[str]:
+        self, graph_get: Callable[[str], Awaitable[dict]], group_id: str
+    ) -> List[str] | None:
         """Resolve an Entra group id to its federatable names (displayName,
         mailNickname) — the keys UM matches against. Returns ``[]`` for
-        site-local groups or on error.
+        site-local groups or when Graph refuses the read, None when the same
+        read may work later.
         """
         url = f"{GRAPH_BASE_URL}/groups/{group_id}?$select=displayName,mailNickname"
         try:
-            resp = await client.get(url, headers=headers)
-            resp.raise_for_status()
-        except Exception:
+            data = await graph_get(url)
+        except httpx.HTTPError as error:
             logger.warning(
                 f"[SharepointIntegration] group name resolution failed for id={group_id}",
                 exc_info=True,
             )
-            return []
-        data = resp.json()
+            return None if self._may_pass(error) else []
         names: List[str] = []
         for key in ("displayName", "mailNickname"):
             val = (data.get(key) or "").strip()
@@ -166,16 +171,13 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
     async def _fetch_item_permissions(
         self,
-        client: httpx.AsyncClient,
-        headers: dict,
+        graph_get: Callable[[str], Awaitable[dict]],
         site_id: str,
         item_id: str,
-        group_name_cache: Dict[str, List[str]],
+        group_name_cache: Dict[str, List[str] | None],
     ) -> List[str]:
         url = f"{GRAPH_BASE_URL}/sites/{site_id}/drive/items/{item_id}/permissions"
-        resp = await client.get(url, headers=headers)
-        resp.raise_for_status()
-        payload = resp.json().get("value") or []
+        payload = (await graph_get(url)).get("value") or []
 
         for perm in payload:
             identities = []
@@ -186,7 +188,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
             for identity in identities:
                 gid = (identity.get("group") or {}).get("id")
                 if gid and gid not in group_name_cache:
-                    group_name_cache[gid] = await self._resolve_group_names(client, headers, gid)
+                    group_name_cache[gid] = await self._resolve_group_names(graph_get, gid)
 
         return self._extract_permissions(payload, group_name_cache)
 
@@ -278,11 +280,9 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                 else:
                     raise
 
-            if new_delta_link and self.credential_id:
-                cursors_local[delta_key] = new_delta_link
-
             refs_by_item_id = references_by_file_id(ingested_refs)
-            group_name_cache: Dict[str, List[str]] = {}
+            group_name_cache: Dict[str, List[str] | None] = {}
+            unread = False
             for item in all_items:
                 item_id = item.get("id")
 
@@ -325,16 +325,14 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
                 try:
                     permissions = await self._fetch_item_permissions(
-                        client=client,
-                        headers=headers,
+                        graph_get=_graph_get,
                         site_id=credentials.site_id,
                         item_id=item["id"],
                         group_name_cache=group_name_cache,
                     )
-                except Exception:
-                    logger.warning(
-                        f"[SharepointIntegration] Failed ACL fetch for reference='{reference}' — skipping; will retry on next discovery", exc_info=True
-                    )
+                except Exception as error:
+                    unread = unread or self._may_pass(error)
+                    logger.warning(f"[SharepointIntegration] Failed ACL fetch for reference='{reference}', skipping", exc_info=True)
                     continue
 
                 found = identify_change(
@@ -367,6 +365,11 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                     previous_reference=found.previous_reference,
                 )
                 d_files.append(d_file)
+
+            if unread or None in group_name_cache.values():
+                logger.warning(f"[SharepointIntegration] some files or groups could not be read now: the next discovery lists the same changes again")
+            elif new_delta_link and self.credential_id:
+                cursors_local[delta_key] = new_delta_link
 
         return d_files, cursors_local
 

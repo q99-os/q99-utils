@@ -308,3 +308,31 @@ async def test_a_folder_list_that_fails_is_an_error_not_a_short_list(monkeypatch
 
     with pytest.raises(httpx.HTTPStatusError):
         await integration.list_tree()
+
+
+@pytest.mark.parametrize("answer, kept", [(429, True), (503, True), (404, False), (403, False)])
+@pytest.mark.parametrize("failing", ["/permissions", "/groups/"])
+async def test_files_whose_readers_could_not_be_read_now_are_listed_again(monkeypatch, failing, answer, kept):
+    def graph(request):
+        url = str(request.url)
+        if failing in url:
+            return httpx.Response(answer, headers={"Retry-After": "0"})
+        if "/permissions" in url:
+            return httpx.Response(200, json={"value": [{"grantedToV2": {"group": {"id": "g1", "email": "ops@x.com"}}}]})
+        if url.endswith("/drive"):
+            return httpx.Response(200, json={"id": "drive-1"})
+        return httpx.Response(200, json={"@odata.deltaLink": "https://g/new", "value": [
+            {"id": "item-1", "name": "a.pdf", "file": {"mimeType": "application/pdf"}, "size": 1, "parentReference": {"path": "/drive/root:"}}]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    integration = _integration(monkeypatch)
+    integration.context, integration.credential_id = SimpleNamespace(file_store=None, config=SimpleNamespace(upload_max_size_mb=10)), "c1"
+    integration.credentials = {"sync_cursors": {"sharepoint_delta:drive-1": "https://g/old"}}
+    monkeypatch.setattr(integration, "get_credentials", AsyncMock(return_value=SimpleNamespace(site_id=SITE_ID, root_folders=[])))
+    monkeypatch.setattr(integration, "_roots_needing_full_scan", AsyncMock(return_value=[]))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client)
+
+    files, cursors = await integration.files_discovery()
+
+    assert cursors == {"sharepoint_delta:drive-1": "https://g/old" if kept else "https://g/new"}
+    assert [f.name for f in files] == (["a.pdf"] if failing == "/groups/" else [])
