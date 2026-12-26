@@ -173,15 +173,7 @@ class BucketIntegration(SourceIntegrationInterface):
         def download() -> bytes:
             return cloud_storage.download_bites_file(container=bucket_name, key=source_key).read()
 
-        try:
-            return BytesIO(await asyncio.to_thread(download))
-        except Exception:
-            logger.warning(
-                f"[BucketIntegration] Failed to fetch — provider={cloud_provider}, "
-                f"bucket={bucket_name}, key={source_key}",
-                exc_info=True,
-            )
-            return None
+        return BytesIO(await asyncio.to_thread(download))
 
     # File discovery (used during onboarding)
 

@@ -276,3 +276,17 @@ async def test_the_host_falls_back_to_the_site_id(monkeypatch):
         "https://contoso.sharepoint.com/sites/BI/Lib/x.xlsx"
     )
     assert f"/shares/{expected}/driveItem/content" in graph_get
+
+
+async def test_a_file_gone_from_the_library_is_missing(monkeypatch):
+    _patch_transport(monkeypatch, response=httpx.Response(404))
+
+    assert await _integration(monkeypatch).get_files_from_path("Docs/item-9") is None
+
+
+@pytest.mark.parametrize("status", [401, 429, 503])
+async def test_a_failed_download_is_an_error_not_a_missing_file(monkeypatch, status):
+    _patch_transport(monkeypatch, response=httpx.Response(status))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await _integration(monkeypatch).get_files_from_path("Docs/item-9")

@@ -386,13 +386,12 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         site_id = self.credentials["site_id"]
         item_id = file_path.rsplit("/", 1)[-1]
         url = f"{GRAPH_BASE_URL}/sites/{site_id}/drive/items/{item_id}/content"
-        try:
-            async with httpx.AsyncClient(timeout=120) as client:
-                response = await client.get(url, headers=headers, follow_redirects=True)
-                response.raise_for_status()
-        except Exception:
-            logger.warning(f"Failed to fetch remote file at {url}", exc_info=True)
+        async with httpx.AsyncClient(timeout=120) as client:
+            response = await client.get(url, headers=headers, follow_redirects=True)
+        if response.status_code == httpx.codes.NOT_FOUND:
+            logger.warning(f"Remote file not found at {url}")
             return None
+        response.raise_for_status()
 
         content_disposition = response.headers.get("Content-Disposition", "")
         content = response.content

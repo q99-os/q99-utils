@@ -173,7 +173,7 @@ async def test_credentials_travel_when_the_provider_matches():
     assert credentials == {"aws_key": "key", "aws_secret": "secret"}
 
 
-async def test_download_failure_returns_none_instead_of_raising():
+async def test_a_failed_download_is_an_error_not_a_missing_file():
     class ExplodingFactory(FakeStorageFactory):
         def get(self, provider, **credentials):
             service = FakeStorageService()
@@ -181,7 +181,8 @@ async def test_download_failure_returns_none_instead_of_raising():
             return service
 
     integration = _integration(factory=ExplodingFactory())
-    assert await integration.get_files_from_path("s3://b/k.txt") is None
+    with pytest.raises(OSError, match="boom"):
+        await integration.get_files_from_path("s3://b/k.txt")
 
 
 async def test_fetching_a_bucket_file_lets_other_work_go_on():

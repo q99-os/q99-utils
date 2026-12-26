@@ -142,3 +142,23 @@ async def test_discovered_metadata_is_populated(tmp_path):
     assert found.file_size == 5
     assert found.source_modified_at == 1234
     assert found.mime_type == "text/plain"
+
+
+async def test_a_file_is_read_and_one_not_on_disk_is_missing(tmp_path):
+    integration = _integration(tmp_path)
+    path = _write(tmp_path / "a.txt", content=b"payload")
+
+    assert (await integration.get_files_from_path(path)).read() == b"payload"
+    assert await integration.get_files_from_path(str(tmp_path / "gone.txt")) is None
+
+
+async def test_a_file_that_cannot_be_read_is_an_error_not_a_missing_file(tmp_path, monkeypatch):
+    path = _write(tmp_path / "a.txt")
+
+    def broken(self):
+        raise OSError("disk")
+
+    monkeypatch.setattr("pathlib.Path.read_bytes", broken)
+
+    with pytest.raises(OSError, match="disk"):
+        await _integration(tmp_path).get_files_from_path(path)

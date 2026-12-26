@@ -42,14 +42,7 @@ class LocalFilesIntegration(SourceIntegrationInterface):
         if not resolved_path.is_file():
             logger.warning(f"Path exists but is not a file: {resolved_path}")
             return None
-        try:
-            def _sync_read():
-                with open(resolved_path, "rb") as f:
-                    return io.BytesIO(f.read())
-            return await asyncio.to_thread(_sync_read)
-        except Exception:
-            logger.exception(f"Failed to read file at {resolved_path}")
-            return None
+        return io.BytesIO(await asyncio.to_thread(resolved_path.read_bytes))
 
     async def get_access_token(self):
         ...
