@@ -7,6 +7,9 @@ survives the delete-and-re-upload that a hand-maintained workbook actually gets.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 
@@ -290,3 +293,18 @@ async def test_a_failed_download_is_an_error_not_a_missing_file(monkeypatch, sta
 
     with pytest.raises(httpx.HTTPStatusError):
         await _integration(monkeypatch).get_files_from_path("Docs/item-9")
+
+
+@pytest.mark.parametrize("answers", [
+    [httpx.Response(429)],
+    [httpx.Response(200, json={"value": [{"name": "A", "folder": {}}], "@odata.nextLink": "https://g/2"}), httpx.Response(503)],
+])
+async def test_a_folder_list_that_fails_is_an_error_not_a_short_list(monkeypatch, answers):
+    left = list(answers)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: left.pop(0)))
+    integration = _integration(monkeypatch)
+    monkeypatch.setattr(integration, "get_credentials", AsyncMock(return_value=SimpleNamespace(site_id=SITE_ID)))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_: client)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await integration.list_tree()

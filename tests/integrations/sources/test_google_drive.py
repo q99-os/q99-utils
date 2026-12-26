@@ -135,3 +135,18 @@ async def test_an_expired_token_scans_everything_again(monkeypatch):
     _, token, _ = await sync(monkeypatch, {}, [http_error(status.HTTP_410_GONE)])
 
     assert token == "fresh"
+
+
+@pytest.mark.parametrize("path, failing", [("", "_list_folder_children"), ("Docs", "resolve_folder_id")])
+@pytest.mark.parametrize("failure, raised", [
+    (http_error(status.HTTP_503_SERVICE_UNAVAILABLE), HttpError),
+    (RefreshError("invalid_grant"), CredentialExpired),
+])
+async def test_a_folder_list_that_fails_is_an_error_not_an_empty_drive(monkeypatch, path, failing, failure, raised):
+    drive = GoogleDriveIntegration(SourceEnum.googledrive, MagicMock(), IntegrationContext())
+    monkeypatch.setattr(drive, "get_credentials", AsyncMock())
+    monkeypatch.setattr(drive, "get_service", AsyncMock())
+    monkeypatch.setattr(drive, failing, MagicMock(side_effect=failure))
+
+    with pytest.raises(raised):
+        await drive.list_tree(path)

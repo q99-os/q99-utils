@@ -108,11 +108,7 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
     async def get_service(self, service_name: str, credentials: OnboardingData, version: str = "v3"):
         access = await self.get_access_token(credentials)
-        try:
-            return build(service_name, version, credentials=access)
-        except Exception:
-            logger.exception("Unable to connect to Google Drive Integration.")
-            return None
+        return build(service_name, version, credentials=access)
 
     # File download
 
@@ -728,18 +724,12 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
         credentials: OnboardingData = await self.get_credentials()
         service = await self.get_service(service_name="drive", credentials=credentials)
 
-        if path:
-            folder_id = await self.resolve_folder_id(service=service, selector=path)
-            name_path = path.strip("/")
-        else:
-            folder_id = "root"
-            name_path = ""
-
+        name_path = path.strip("/")
         try:
+            folder_id = await self.resolve_folder_id(service=service, selector=path) if path else "root"
             children_data = await asyncio.to_thread(self._list_folder_children, service, folder_id)
-        except Exception:
-            logger.warning(f"[GoogleDriveIntegration] list_tree error for {folder_id}", exc_info=True)
-            return [], False
+        except RefreshError as exc:
+            translate_refresh_error(exc, source=self.source)
 
         return [
             ResourceNode(

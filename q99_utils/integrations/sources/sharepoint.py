@@ -576,12 +576,8 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         async with httpx.AsyncClient(timeout=60.0) as client:
             while next_url:
-                try:
-                    resp = await client.get(next_url, headers=headers)
-                    resp.raise_for_status()
-                except Exception:
-                    logger.warning(f"[SharepointIntegration] list_tree error at {path}", exc_info=True)
-                    break
+                resp = await client.get(next_url, headers=headers)
+                resp.raise_for_status()
                 data = resp.json()
 
                 for item in data.get("value", []):
