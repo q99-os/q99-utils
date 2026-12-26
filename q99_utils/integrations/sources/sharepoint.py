@@ -380,7 +380,6 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         *args,
         **kwargs,
     ):
-        config = config or {}
         access_token = await self.get_access_token()
         headers = {"Authorization": f"Bearer {access_token}"}
         site_id = self.credentials["site_id"]
@@ -393,20 +392,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
             return None
         response.raise_for_status()
 
-        content_disposition = response.headers.get("Content-Disposition", "")
-        content = response.content
-
-        if content_disposition and "filename=" in content_disposition:
-            filename = content_disposition.split("filename=")[-1].strip('"')
-        else:
-            filename = file_path.split("/")[-1]
-        _, file_extension = os.path.splitext(filename)
-        file_extension = file_extension.lstrip(".")
-
-        if "file_format" in config and file_extension not in config["file_format"]:
-            return None
-
-        return io.BytesIO(content)
+        return io.BytesIO(response.content)
 
     @staticmethod
     def _host(credentials: OnboardingData, fallback: Dict) -> Optional[str]:
