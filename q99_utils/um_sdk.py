@@ -95,10 +95,11 @@ class UserManagerSDK:
             )# UM does not respond
 
         if response.is_error:
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=response.json(),
-            )
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = "User Manager answered without a readable error."
+            raise HTTPException(status_code=response.status_code, detail=detail)
         if response.status_code == status.HTTP_204_NO_CONTENT or not response.content:
             return None
 

@@ -61,7 +61,10 @@ class GmailMailboxIntegration(MailboxIntegration):
         if not response.is_error:
             return response.json()["access_token"]
 
-        error = response.json().get("error") if response.content else None
+        try:
+            error = response.json().get("error")
+        except ValueError:
+            error = None
         if error == "invalid_client":
             raise AppCredentialExpired(
                 "Google rejected the company Google application. Its client secret was "
