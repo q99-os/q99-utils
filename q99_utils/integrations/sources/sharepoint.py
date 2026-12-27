@@ -145,15 +145,6 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         return names
 
     @staticmethod
-    def _root_like_pattern(root: str) -> str:
-        """LIKE pattern matching everything stored under *root*.
-
-        References are built as ``<root>/<driveItem id>`` with no leading
-        slash, so the pattern must not have one either.
-        """
-        return f"{root}/%" if root else "%"
-
-    @staticmethod
     def _is_path_in_scope(path: str, root_selectors: List[str] | str | None) -> bool:
         """Check if *path* falls within any of the given root selectors.
 
@@ -317,11 +308,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                 source_modified_at = None
                 last_modified_str = item.get("lastModifiedDateTime")
                 if last_modified_str:
-                    source_modified_at = int(
-                        datetime.fromisoformat(
-                            last_modified_str.replace("Z", "+00:00")
-                        ).timestamp()
-                    )
+                    source_modified_at = int(datetime.fromisoformat(last_modified_str).timestamp())
 
                 try:
                     permissions = await self._fetch_item_permissions(

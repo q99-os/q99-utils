@@ -56,7 +56,7 @@ def _timestamp(value: datetime | str) -> datetime:
     if not isinstance(value, str):
         raise ValueError("Mirico time values must be datetimes or ISO 8601 strings.")
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(value)
     except ValueError:
         raise ValueError("Mirico time values must be ISO 8601 timestamps.") from None
 
