@@ -59,16 +59,13 @@ def _patch_transport(monkeypatch, *, responses) -> list:
         async def __aexit__(self, *exc_info):
             return False
 
-        async def _answer(self, method, url, **kwargs):
+        async def request(self, method, url, **kwargs):
             calls.append((method, url, kwargs))
             status, payload = remaining.pop(0)
             return httpx.Response(status, json=payload, request=httpx.Request(method, url))
 
-        async def get(self, url, **kwargs):
-            return await self._answer("GET", url, **kwargs)
-
         async def post(self, url, **kwargs):
-            return await self._answer("POST", url, **kwargs)
+            return await self.request("POST", url, **kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
     return calls

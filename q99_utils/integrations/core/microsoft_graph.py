@@ -256,11 +256,7 @@ class DelegatedGraphClient:
         params: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        try:
-            return await self._get_once(endpoint, params, headers)
-        except DelegatedTokenExpired:
-            await self.refresh()
-            return await self._get_once(endpoint, params, headers)
+        return await self._send("GET", endpoint, headers=headers, params=params or {})
 
     async def post(
         self,
@@ -268,48 +264,33 @@ class DelegatedGraphClient:
         body: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        return await self._send("POST", endpoint, json=body or {}, params=params or {})
+
+    async def _send(self, method: str, endpoint: str, **request: Any) -> Dict[str, Any]:
         try:
-            return await self._post_once(endpoint, body, params)
+            return await self._send_once(method, endpoint, **request)
         except DelegatedTokenExpired:
             await self.refresh()
-            return await self._post_once(endpoint, body, params)
+            return await self._send_once(method, endpoint, **request)
 
-    async def _get_once(
+    async def _send_once(
         self,
+        method: str,
         endpoint: str,
-        params: Optional[Dict[str, Any]],
-        headers: Optional[Dict[str, str]],
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        **request: Any,
     ) -> Dict[str, Any]:
         request_headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",
-        }
-        request_headers.update(headers or {})
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            response = await client.get(
-                f"{GRAPH_BASE_URL}{endpoint}", headers=request_headers, params=params or {}
-            )
-        return self._read(response, "GET", endpoint)
-
-    async def _post_once(
-        self,
-        endpoint: str,
-        body: Optional[Dict[str, Any]],
-        params: Optional[Dict[str, Any]],
-    ) -> Dict[str, Any]:
-        headers = {
-            "Authorization": f"Bearer {self._token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
+            **(headers or {}),
         }
         async with httpx.AsyncClient(timeout=self._timeout) as client:
-            response = await client.post(
-                f"{GRAPH_BASE_URL}{endpoint}",
-                headers=headers,
-                json=body or {},
-                params=params or {},
+            response = await client.request(
+                method, f"{GRAPH_BASE_URL}{endpoint}", headers=request_headers, **request
             )
-        return self._read(response, "POST", endpoint)
+        return self._read(response, method, endpoint)
 
     def _read(self, response: httpx.Response, method: str, endpoint: str) -> Dict[str, Any]:
         """The one place that decides what a status code means for this client."""
