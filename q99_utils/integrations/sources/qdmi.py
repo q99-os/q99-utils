@@ -43,19 +43,11 @@ class QDMIDriver(Protocol):
     def open_device(self, device_id: str) -> QDMIDevice: ...
 
 
-# How MQT reports a device's refusal: RuntimeError, except "invalid argument"
-# (ValueError) and "out of range" (IndexError).
-_DEVICE_ERRORS = (RuntimeError, ValueError, IndexError)
+# The errors MQT raises when a device or a job refuses something: mostly
+# RuntimeError, ValueError for "invalid argument", IndexError for "out of range".
+_MQT_ERRORS = (RuntimeError, ValueError, IndexError)
 
-_STATES_OF_A_JOB_THAT_HAS_ENDED = {qdmi.Job.Status.DONE, qdmi.Job.Status.FAILED, qdmi.Job.Status.CANCELED}
-
-# How the error describes a job that has no result: one that ended without
-# one, or, in any other state, one that is still on its way.
-_DESCRIPTION_OF_JOBS_THAT_ENDED_WITHOUT_A_RESULT = {
-    qdmi.Job.Status.FAILED: "failed",
-    qdmi.Job.Status.CANCELED: "was cancelled",
-}
-_DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY = "is not done yet"
+_ENDED = {qdmi.Job.Status.DONE, qdmi.Job.Status.FAILED, qdmi.Job.Status.CANCELED}
 
 
 @register(SourceEnum.qdmi)
@@ -93,62 +85,77 @@ class QDMIIntegration(QPUIntegration):
         # JobRef checks shots too, but only after the job has reached the device.
         if shots <= 0:
             raise ValueError(f"shots must be positive, got {shots}")
-        job = await asyncio.to_thread(self._devices.submit, device_id, program, shots)
-        ref = JobRef(device_id=device_id, vendor_job_id=str(job.id), shots=shots)
-        self._jobs.keep(ref, job)
-        logger.info("Submitted job %s to %s with %s shots", ref.vendor_job_id, device_id, shots)
-        return ref
+        mqt_job = await asyncio.to_thread(self._devices.submit, device_id, program, shots)
+        job = JobRef(device_id=device_id, vendor_job_id=str(mqt_job.id), shots=shots)
+        self._jobs.keep(job, mqt_job)
+        logger.info("Submitted job %s to %s with %s shots", job.vendor_job_id, device_id, shots)
+        return job
+
+    # In the methods below, ``job`` is the host's JobRef, and ``mqt_job`` is
+    # MQT's handle for the same job, which we keep in memory.
 
     async def get_status(self, job: JobRef) -> JobStatus:
-        status = await _call_mqt_translating_errors(job, self._jobs.find(job).check, "could not be checked")
+        mqt_job = self._jobs.find(job)
+        status = await _call_mqt_translating_errors(job, mqt_job.check, "could not be checked")
         if status == qdmi.Job.Status.FAILED:
             logger.warning("Job %s on %s failed", job.vendor_job_id, job.device_id)
         return JobStatus(status.name)
 
     async def get_result(self, job: JobRef) -> JobResult:
         """The measurements of a job whose status is DONE."""
-        live_job = self._jobs.find(job)
-        # Checked first: MQT's error for a job without counts doesn't say why.
-        status = await _call_mqt_translating_errors(job, live_job.check, "could not be checked")
+        mqt_job = self._jobs.find(job)
+        # We check the status first, because MQT's error for a job without
+        # counts doesn't say why it has none.
+        status = await _call_mqt_translating_errors(job, mqt_job.check, "could not be checked")
         if status != qdmi.Job.Status.DONE:
-            job_situation = _DESCRIPTION_OF_JOBS_THAT_ENDED_WITHOUT_A_RESULT.get(
-                status, _DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY
-            )
-            raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {job_situation}: it has no result.")
+            raise IntegrationError(f"{_name(job)} {_why_there_is_no_result(status)}: it has no result.")
+
         counts = await _call_mqt_translating_errors(
-            job, live_job.get_counts, "is done, but its result could not be read"
+            job, mqt_job.get_counts, "is done, but its result could not be read"
         )
         logger.info("Read the result of job %s on %s: %s outcomes", job.vendor_job_id, job.device_id, len(counts))
         return JobResult(counts=dict(counts))
 
     async def cancel(self, job: JobRef) -> None:
-        """Stops the job. A job that has already ended is left as it ended."""
-        live_job = self._jobs.find(job)
+        """Stops the job. A job that has already ended is left as it ended, without an error."""
+        mqt_job = self._jobs.find(job)
         try:
-            await asyncio.to_thread(live_job.cancel)
-        except _DEVICE_ERRORS as exc:
-            # MQT refuses to cancel a job that has ended, and it may have ended
-            # a moment ago, so only now do we ask.
-            status = await _call_mqt_translating_errors(job, live_job.check, "could not be checked")
-            if status not in _STATES_OF_A_JOB_THAT_HAS_ENDED:
-                raise IntegrationError(
-                    f"Job {job.vendor_job_id} on {job.device_id} could not be cancelled: {exc}"
-                ) from exc
-            logger.info("Job %s on %s had already ended %s", job.vendor_job_id, job.device_id, status.name)
-            return
+            await asyncio.to_thread(mqt_job.cancel)
+        except _MQT_ERRORS as refusal:
+            # MQT refuses to cancel a job that has already ended. The job may
+            # have ended only a moment ago, so we ask how it is only now.
+            status = await _call_mqt_translating_errors(job, mqt_job.check, "could not be checked")
+            if status in _ENDED:
+                logger.info("Job %s on %s had already ended %s", job.vendor_job_id, job.device_id, status.name)
+                return
+            raise IntegrationError(f"{_name(job)} could not be cancelled: {refusal}") from refusal
+
         logger.info("Cancelled job %s on %s", job.vendor_job_id, job.device_id)
+
+
+def _name(job: JobRef) -> str:
+    """How errors name a job, for example "Job 42 on mqt.ddsim.default"."""
+    return f"Job {job.vendor_job_id} on {job.device_id}"
+
+
+def _why_there_is_no_result(status: qdmi.Job.Status) -> str:
+    if status == qdmi.Job.Status.FAILED:
+        return "failed"
+    if status == qdmi.Job.Status.CANCELED:
+        return "was cancelled"
+    return "is not done yet"
 
 
 async def _call_mqt_translating_errors[Answer](job: JobRef, call: Callable[[], Answer], failure: str) -> Answer:
     """Runs a blocking MQT call about a job in a worker thread.
 
-    MQT's errors become an ``IntegrationError`` that names the job and its
-    device, says what ``failure`` happened, and keeps MQT's message.
+    If MQT raises, the host gets an ``IntegrationError`` instead, for example
+    "Job 42 on mqt.ddsim.default could not be checked: Timeout.".
     """
     try:
         return await asyncio.to_thread(call)
-    except _DEVICE_ERRORS as exc:
-        raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {failure}: {exc}") from exc
+    except _MQT_ERRORS as error:
+        raise IntegrationError(f"{_name(job)} {failure}: {error}") from error
 
 
 class InstalledDevices:
@@ -175,30 +182,30 @@ class InstalledDevices:
         for device_id in self._driver.registered_device_ids():
             try:
                 devices.append(self.describe(device_id))
-            except IntegrationError as exc:
+            except IntegrationError as error:
                 # One broken device mustn't hide the others, but someone should hear about it.
-                logger.warning("Left QDMI device %s out of the list: %s", device_id, exc, exc_info=True)
+                logger.warning("Left QDMI device %s out of the list: %s", device_id, error, exc_info=True)
         return devices
 
     def submit(self, device_id: str, program: str, shots: int) -> qdmi.Job:
         device = self._open(device_id)
-        # Checked first: MQT would refuse with just "Setting programs".
+        # We check this first, because MQT would refuse with just "Setting programs".
         if not _can_run_jobs(device):
             raise IntegrationError(f"QDMI device {device_id!r} only describes a chip: it can't run jobs.")
         try:
             return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
-        except _DEVICE_ERRORS as exc:
-            raise IntegrationError(f"QDMI device {device_id!r} did not accept the job: {exc}") from exc
+        except _MQT_ERRORS as error:
+            raise IntegrationError(f"QDMI device {device_id!r} did not accept the job: {error}") from error
 
     def _open(self, device_id: str) -> QDMIDevice:
         """``ResourceNotFound`` if the device isn't installed, ``IntegrationError`` if it won't open."""
-        # Checked against the installed devices, so we never have to read MQT's error text.
+        # We check the installed list first, so we never have to read MQT's error text.
         if device_id not in self._driver.registered_device_ids():
             raise ResourceNotFound(f"No QDMI device {device_id!r}.")
         try:
             return self._driver.open_device(device_id)
-        except _DEVICE_ERRORS as exc:
-            raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {exc}") from exc
+        except _MQT_ERRORS as error:
+            raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {error}") from error
 
 
 def _can_run_jobs(device: QDMIDevice) -> bool:
@@ -207,20 +214,20 @@ def _can_run_jobs(device: QDMIDevice) -> bool:
 
 
 class InMemoryJobRegistry:
-    """The live handles of the jobs this integration submitted, to check on them later.
+    """MQT's handles for the jobs this integration submitted, so we can check on them later.
 
-    Kept by device and vendor job id, because two devices can hand out the
-    same job id. They don't survive a restart.
+    A job is kept under its device and its job id together, because two
+    devices can hand out the same job id. Nothing here survives a restart.
     """
 
     def __init__(self) -> None:
-        self._jobs: dict[tuple[str, str], qdmi.Job] = {}
+        self._mqt_jobs: dict[tuple[str, str], qdmi.Job] = {}
 
-    def keep(self, ref: JobRef, job: qdmi.Job) -> None:
-        self._jobs[(ref.device_id, ref.vendor_job_id)] = job
+    def keep(self, job: JobRef, mqt_job: qdmi.Job) -> None:
+        self._mqt_jobs[(job.device_id, job.vendor_job_id)] = mqt_job
 
-    def find(self, ref: JobRef) -> qdmi.Job:
+    def find(self, job: JobRef) -> qdmi.Job:
         try:
-            return self._jobs[(ref.device_id, ref.vendor_job_id)]
+            return self._mqt_jobs[(job.device_id, job.vendor_job_id)]
         except KeyError:
-            raise ResourceNotFound(f"No job {ref.vendor_job_id} on {ref.device_id}.") from None
+            raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
