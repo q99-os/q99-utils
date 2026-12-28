@@ -23,6 +23,7 @@ OPENWELLS_KNOWN_TABLES = [
     "DM_EVENT",
     "DM_WELL_PLAN_T",
     "DM_WELL_PLAN_OP",
+    "DM_WELL_PLAN_HOLE_SECT",
     "DM_REPORT_JOURNAL",
     "DM_DAILY",
     # Rigs
@@ -33,12 +34,16 @@ OPENWELLS_KNOWN_TABLES = [
     "DM_BHA_RUN",
     "DM_PIPE_RUN",
     "DM_PIPE_DATA",
+    "DM_PIPE_TALLY",
     "DM_BIT_OP",
+    "DM_BHA_OP",
     "DM_CASING",
     # Fluids & mud
     "CD_FLUID",
     "DM_MUD_PRODUCT",
+    "DM_MUD_PRODUCT_TRAN",
     "DM_MUD_VOLUME",
+    "DM_PIT_OP",
     "DM_FLUID_LOSS",
     # Cement
     "CD_CEMENT_JOB",
@@ -52,6 +57,8 @@ OPENWELLS_KNOWN_TABLES = [
     "DM_LOG_SERVICE",
     # Geology
     "CD_WELLBORE_FORMATION",
+    "CD_HOLE_SECT_GROUP",
+    "DM_WELLBORE_INTEG",
     # Surveys
     "CD_DEFINITIVE_SURVEY_HEADER",
     "CD_DEFINITIVE_SURVEY_STATION",
