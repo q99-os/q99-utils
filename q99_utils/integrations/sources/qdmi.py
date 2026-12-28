@@ -7,6 +7,7 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from typing import Protocol
 
 from mqt.core import qdmi
@@ -101,7 +102,7 @@ class QDMIIntegration(QPUIntegration):
         return ref
 
     async def get_status(self, job: JobRef) -> JobStatus:
-        status = await asyncio.to_thread(self._job(job).check)
+        status = await _ask_about(job, "could not be checked", self._job(job).check)
         if status == qdmi.Job.Status.FAILED:
             logger.warning("Job %s on %s failed", job.vendor_job_id, job.device_id)
         return JobStatus(status.name)
@@ -109,27 +110,32 @@ class QDMIIntegration(QPUIntegration):
     async def get_result(self, job: JobRef) -> JobResult:
         """The measurements of a job whose status is DONE."""
         live_job = self._job(job)
-        try:
-            counts = await asyncio.to_thread(live_job.get_counts)
-        except RuntimeError as exc:
-            status = await asyncio.to_thread(live_job.check)
+        # Checked first: MQT's error for a job without counts doesn't say why.
+        status = await _ask_about(job, "could not be checked", live_job.check)
+        if status != qdmi.Job.Status.DONE:
             job_situation = _DESCRIPTION_OF_JOBS_THAT_ENDED_WITHOUT_A_RESULT.get(
                 status, _DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY
             )
-            raise IntegrationError(
-                f"Job {job.vendor_job_id} on {job.device_id} {job_situation}: it has no result."
-            ) from exc
+            raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {job_situation}: it has no result.")
+        counts = await _ask_about(job, "is done, but its result could not be read", live_job.get_counts)
         logger.info("Read the result of job %s on %s: %s outcomes", job.vendor_job_id, job.device_id, len(counts))
         return JobResult(counts=dict(counts))
 
     async def cancel(self, job: JobRef) -> None:
+        """Stops the job. A job that has already ended is left as it ended."""
         live_job = self._job(job)
-        # MQT refuses to cancel a job that is done or failed.
-        status = await asyncio.to_thread(live_job.check)
-        if status in _STATES_OF_A_JOB_THAT_HAS_ENDED:
+        try:
+            await asyncio.to_thread(live_job.cancel)
+        except _DEVICE_ERRORS as exc:
+            # MQT refuses to cancel a job that has ended, and it may have ended
+            # a moment ago, so only now do we ask.
+            status = await _ask_about(job, "could not be checked", live_job.check)
+            if status not in _STATES_OF_A_JOB_THAT_HAS_ENDED:
+                raise IntegrationError(
+                    f"Job {job.vendor_job_id} on {job.device_id} could not be cancelled: {exc}"
+                ) from exc
             logger.info("Job %s on %s had already ended %s", job.vendor_job_id, job.device_id, status.name)
             return
-        await asyncio.to_thread(live_job.cancel)
         logger.info("Cancelled job %s on %s", job.vendor_job_id, job.device_id)
 
     def _job(self, job: JobRef) -> qdmi.Job:
@@ -137,6 +143,14 @@ class QDMIIntegration(QPUIntegration):
             return self._jobs[(job.device_id, job.vendor_job_id)]
         except KeyError:
             raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
+
+
+async def _ask_about[Answer](job: JobRef, what_went_wrong: str, ask: Callable[[], Answer]) -> Answer:
+    """Asks MQT about a job in a worker thread. Its refusals become ``IntegrationError``."""
+    try:
+        return await asyncio.to_thread(ask)
+    except _DEVICE_ERRORS as exc:
+        raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {what_went_wrong}: {exc}") from exc
 
 
 def _open(driver: QDMIDriver, device_id: str) -> QDMIDevice:

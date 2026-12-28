@@ -43,7 +43,7 @@ SLOW = (
 
 
 class DeviceThatNumbersEveryJobOne:
-    """A stub: every job it takes gets id "1" and the counts given.
+    """A stub: every job it takes is done at once, with id "1" and the counts given.
 
     DDSIM's job ids are random, so only a stub can make two devices hand out
     the same id.
@@ -56,7 +56,7 @@ class DeviceThatNumbersEveryJobOne:
         return [qdmi.ProgramFormat.QASM3]
 
     def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
-        return SimpleNamespace(id="1", get_counts=lambda: self._counts)
+        return SimpleNamespace(id="1", check=lambda: qdmi.Job.Status.DONE, get_counts=lambda: self._counts)
 
 
 class DeviceThatRefusesWith:
@@ -77,7 +77,91 @@ class DeviceThatRefusesWith:
         raise self._error
 
 
-StubDevice = DeviceThatNumbersEveryJobOne | DeviceThatRefusesWith
+class JobThatStopsAnswering:
+    """A stub job whose every call fails the way MQT fails when the vendor times out.
+
+    DDSIM runs in this process and always answers, so only a stub can time out.
+    """
+
+    id = "1"
+
+    def check(self) -> qdmi.Job.Status:
+        raise RuntimeError("Checking job status: Timeout.")
+
+    def get_counts(self) -> dict[str, int]:
+        raise RuntimeError("Getting counts: Timeout.")
+
+    def cancel(self) -> None:
+        raise RuntimeError("Cancelling job: Timeout.")
+
+
+class JobThatEndsJustBeforeItIsCancelled:
+    """A stub job that is running when first checked, and done by the time cancel reaches it.
+
+    MQT then refuses the cancel as it does for any job that has ended (measured
+    with DDSIM: ValueError "Invalid argument"). DDSIM can't be timed this finely.
+    """
+
+    id = "1"
+
+    def __init__(self) -> None:
+        self._status = qdmi.Job.Status.RUNNING
+
+    def check(self) -> qdmi.Job.Status:
+        status, self._status = self._status, qdmi.Job.Status.DONE
+        return status
+
+    def cancel(self) -> None:
+        self._status = qdmi.Job.Status.DONE
+        raise ValueError("Cancelling job: Invalid argument.")
+
+
+class JobThatIsDoneButWhoseCountsCannotBeRead:
+    """A stub job that is DONE, but whose counts MQT can't read (out of memory, say)."""
+
+    id = "1"
+
+    def check(self) -> qdmi.Job.Status:
+        return qdmi.Job.Status.DONE
+
+    def get_counts(self) -> dict[str, int]:
+        raise RuntimeError("Getting counts: Out of memory.")
+
+
+class RunningJobTheVendorWontCancel:
+    """A stub job that keeps running, and whose vendor refuses to cancel it."""
+
+    id = "1"
+
+    def check(self) -> qdmi.Job.Status:
+        return qdmi.Job.Status.RUNNING
+
+    def cancel(self) -> None:
+        raise RuntimeError("Cancelling job: Permission denied.")
+
+
+StubJob = (
+    JobThatStopsAnswering
+    | JobThatEndsJustBeforeItIsCancelled
+    | JobThatIsDoneButWhoseCountsCannotBeRead
+    | RunningJobTheVendorWontCancel
+)
+
+
+class DeviceThatHandsOut:
+    """A stub device: takes every job and hands back the stub job given."""
+
+    def __init__(self, job: StubJob) -> None:
+        self._job = job
+
+    def supported_program_formats(self) -> list[qdmi.ProgramFormat]:
+        return [qdmi.ProgramFormat.QASM3]
+
+    def submit_job(self, program: str, program_format: object, num_shots: int) -> StubJob:
+        return self._job
+
+
+StubDevice = DeviceThatNumbersEveryJobOne | DeviceThatRefusesWith | DeviceThatHandsOut
 
 
 class StubDriver:
@@ -268,6 +352,40 @@ async def test_every_kind_of_refusal_mqt_raises_is_an_integration_error(refusal)
 
     with pytest.raises(IntegrationError, match="device.a"):
         await qpu.submit("device.a", BELL, shots=10)
+
+
+@pytest.mark.parametrize("ask", ["get_status", "get_result", "cancel"])
+async def test_a_vendor_that_stops_answering_about_a_job_is_an_integration_error(ask):
+    qpu = qpu_with(StubDriver({"device.a": DeviceThatHandsOut(JobThatStopsAnswering())}))
+    job = await qpu.submit("device.a", BELL, shots=10)
+
+    with pytest.raises(IntegrationError, match="Job 1 on device.a.*Timeout"):
+        await getattr(qpu, ask)(job)
+
+
+async def test_cancelling_a_job_that_ends_while_being_cancelled_leaves_it_as_it_ended():
+    qpu = qpu_with(StubDriver({"device.a": DeviceThatHandsOut(JobThatEndsJustBeforeItIsCancelled())}))
+    job = await qpu.submit("device.a", BELL, shots=10)
+
+    await qpu.cancel(job)
+
+    assert await qpu.get_status(job) is JobStatus.DONE
+
+
+async def test_a_running_job_the_vendor_wont_cancel_says_so():
+    qpu = qpu_with(StubDriver({"device.a": DeviceThatHandsOut(RunningJobTheVendorWontCancel())}))
+    job = await qpu.submit("device.a", BELL, shots=10)
+
+    with pytest.raises(IntegrationError, match="Job 1 on device.a could not be cancelled.*Permission denied"):
+        await qpu.cancel(job)
+
+
+async def test_a_done_job_whose_result_cannot_be_read_does_not_say_it_is_not_done():
+    qpu = qpu_with(StubDriver({"device.a": DeviceThatHandsOut(JobThatIsDoneButWhoseCountsCannotBeRead())}))
+    job = await qpu.submit("device.a", BELL, shots=10)
+
+    with pytest.raises(IntegrationError, match="Job 1 on device.a.*could not be read.*Out of memory"):
+        await qpu.get_result(job)
 
 
 async def test_a_submitted_job_is_logged_without_its_program(qpu, caplog):
