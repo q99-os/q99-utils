@@ -232,7 +232,7 @@ these, so the host always sees the same seven.
   cancelled, or isn't done yet raises an error that says which of the three.
 - **Jobs live in memory only.** `JobsSubmittedHere` remembers the jobs this
   integration submitted, but a restart or a new instance forgets them. Finding
-  a job again by its id, with the caller's credentials, is a later ticket.
+  a job again by its id, with the caller's credentials, is SCRUM-936.
 
 ---
 
@@ -292,7 +292,7 @@ Why it works this way:
   `ValueError`, and the check happens before anything reaches the device.
 - **A note on "unknown job":** today this only means "this object doesn't have it
   in memory". The job might still be running at the vendor, so don't submit it
-  again. Finding a job again by its id is a later ticket.
+  again. Finding a job again by its id is SCRUM-936.
 
 ---
 
@@ -350,7 +350,7 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
 
 ## Where this is going
 
-The quantum work is the epic **SCRUM-818**, split into ten tickets:
+The quantum work is the epic **SCRUM-818**, split into these tickets:
 
 | Ticket | What it adds |
 |---|---|
@@ -363,3 +363,8 @@ The quantum work is the epic **SCRUM-818**, split into ten tickets:
 | 857 | IonQ, reached directly |
 | 858–859 | Amazon Braket, and keeping AWS credentials apart |
 | 860 | IBM Quantum |
+| 925 | Upgrade MQT Core to 4.3, which the new IBM and Braket QDMI devices need |
+| 935 | Compile a program for a specific chip before submitting (IBM runs only compiled programs) |
+| 936 | Follow a job by its id with the provider's credentials; IBM and Braket as their own integrations (adapts SCRUM-819) |
+
+The planned order from here: 853, 854, 925, 936, 935, then 860 and 858.
