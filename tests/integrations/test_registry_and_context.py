@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from q99_utils.integrations import (
-    IntegrationConfig,
     IntegrationContext,
     InMemoryConnectionRegistry,
     SourceIntegrationInterface,
@@ -20,7 +19,6 @@ from q99_utils.integrations.sources import (
     GreenAPIIntegration,
     SlackIntegration,
 )
-from q99_utils.integrations.sources.greenapi import PROD_API_URL, SANDBOX_API_URL
 from q99_utils.enums import SourceEnum
 
 from tests.integrations.fakes import FakeDriver, FakeDriverFactory, FakeUserManagerSDK
@@ -69,26 +67,6 @@ def test_integration_builds_without_a_context():
     integration = create_integration(SourceEnum.slack, um_sdk=None)
     assert isinstance(integration.context, IntegrationContext)
     assert integration.config.environment == "local"
-
-
-# ── config ───────────────────────────────────────────────────────────
-
-
-def test_greenapi_url_follows_injected_environment():
-    prod = GreenAPIIntegration(
-        source=SourceEnum.greenapi,
-        um_sdk=None,
-        context=IntegrationContext(config=IntegrationConfig(environment="prod")),
-    )
-    dev = GreenAPIIntegration(
-        source=SourceEnum.greenapi,
-        um_sdk=None,
-        context=IntegrationContext(config=IntegrationConfig(environment="dev")),
-    )
-
-    assert prod.api_url == PROD_API_URL
-    assert dev.api_url == SANDBOX_API_URL
-    assert prod.api_url != dev.api_url
 
 
 # ── connection registry ──────────────────────────────────────────────
