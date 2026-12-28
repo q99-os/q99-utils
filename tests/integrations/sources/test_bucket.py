@@ -387,3 +387,9 @@ async def test_a_credential_that_cannot_be_read_is_an_error_and_is_read_again():
     await integration._load_external_config()
 
     assert integration.bucket_name == "customer-bucket"
+
+
+async def test_a_tree_cut_short_says_so(monkeypatch):
+    monkeypatch.setattr(FakeStorageService, "list_tree", lambda self, container, prefixes, depth: ([], True))
+
+    assert await _integration().list_tree() == ([], True)

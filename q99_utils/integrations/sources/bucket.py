@@ -259,7 +259,7 @@ class BucketIntegration(SourceIntegrationInterface):
             start_prefixes = [""]
 
         prefixes = [self._normalize_prefix(p) for p in start_prefixes]
-        folder_nodes, _ = await asyncio.to_thread(
+        folder_nodes, truncated = await asyncio.to_thread(
             cloud_storage.list_tree, self.bucket_name, prefixes, 1,
         )
 
@@ -276,7 +276,7 @@ class BucketIntegration(SourceIntegrationInterface):
                 for fn in nodes
             ]
 
-        return to_resource_nodes(folder_nodes), False
+        return to_resource_nodes(folder_nodes), truncated
 
 
 __all__ = ["BucketIntegration", "PROVIDER_BY_BUCKET_SOURCE"]
