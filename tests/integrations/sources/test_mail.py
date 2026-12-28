@@ -25,6 +25,7 @@ from q99_utils.integrations.sources.outlook import (
 )
 from q99_utils.enums import SourceEnum
 from q99_utils.models import OnboardingData
+from tests.integrations.fakes import replay_http
 
 ATTACHMENT = {"name": "note.txt", "content_b64": base64.b64encode(b"hola").decode()}
 
@@ -145,75 +146,44 @@ def test_raw_message_keeps_the_html_part():
 # Delivery
 
 
-def _patch_transport(monkeypatch, *, responses) -> list:
-    """Replay ``responses`` for successive calls; record (method, url)."""
-    calls: list = []
-    remaining = list(responses)
-
-    class FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc_info):
-            return False
-
-        async def request(self, method, url, **kwargs):
-            calls.append((method, url))
-            status, payload = remaining.pop(0)
-            return httpx.Response(status, json=payload, request=httpx.Request(method, url))
-
-        async def post(self, url, **kwargs):
-            return await self.request("POST", url, **kwargs)
-
-    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
-    return calls
-
-
 def test_client_needs_an_access_token():
     with pytest.raises(ValueError):
         GraphMailClient(OnboardingData(source=SourceEnum.outlook))
 
 
 async def test_send_mail_posts_as_the_signed_in_user(monkeypatch, credentials):
-    calls = _patch_transport(monkeypatch, responses=[(202, None)])
+    requests = replay_http(monkeypatch, (202, None))
 
     result = await GraphMailClient(credentials).send_mail(
         subject="s", html="<b>hi</b>", to=["a@q99.ai"]
     )
 
     assert result == {}
-    assert calls[0][1].endswith(SEND_MAIL_AS_USER)
+    assert str(requests[0].url).endswith(SEND_MAIL_AS_USER)
 
 
 async def test_expired_token_is_refreshed_and_the_call_retried(monkeypatch, credentials):
-    calls = _patch_transport(
+    requests = replay_http(
         monkeypatch,
-        responses=[
-            (401, {"error": "expired"}),
-            (200, {"access_token": "fresh-token", "refresh_token": "refresh-2"}),
-            (202, None),
-        ],
+        (401, {"error": "expired"}),
+        (200, {"access_token": "fresh-token", "refresh_token": "refresh-2"}),
+        (202, None),
     )
     client = GraphMailClient(credentials)
 
     await client.send_mail(subject="s", html="<b>hi</b>", to=["a@q99.ai"])
 
-    assert len(calls) == 3
-    assert "login.microsoftonline.com" in calls[1][1]
+    assert len(requests) == 3
+    assert requests[1].url.host == "login.microsoftonline.com"
     assert client.access_token == "fresh-token"
 
 
 async def test_a_rotated_refresh_token_is_kept(monkeypatch, credentials):
-    _patch_transport(
+    replay_http(
         monkeypatch,
-        responses=[
-            (401, {"error": "expired"}),
-            (200, {"access_token": "fresh-token", "refresh_token": "refresh-2"}),
-            (202, None),
-        ],
+        (401, {"error": "expired"}),
+        (200, {"access_token": "fresh-token", "refresh_token": "refresh-2"}),
+        (202, None),
     )
     client = GraphMailClient(credentials)
 
@@ -223,13 +193,11 @@ async def test_a_rotated_refresh_token_is_kept(monkeypatch, credentials):
 
 
 async def test_refresh_without_rotation_keeps_the_old_one(monkeypatch, credentials):
-    _patch_transport(
+    replay_http(
         monkeypatch,
-        responses=[
-            (401, {"error": "expired"}),
-            (200, {"access_token": "fresh-token"}),
-            (202, None),
-        ],
+        (401, {"error": "expired"}),
+        (200, {"access_token": "fresh-token"}),
+        (202, None),
     )
     client = GraphMailClient(credentials)
 
@@ -243,13 +211,11 @@ async def test_refresh_without_rotation_keeps_the_old_one(monkeypatch, credentia
 async def test_a_refresh_reaches_the_host_so_it_can_be_stored(monkeypatch, credentials):
     """Without this hand-off the refresh lasts as long as the process does, and the
     rotated token Microsoft just issued is lost — leaving the stored one dead."""
-    _patch_transport(
+    replay_http(
         monkeypatch,
-        responses=[
-            (401, {"error": "expired"}),
-            (200, {"access_token": "fresh-token", "refresh_token": "refresh-2"}),
-            (202, None),
-        ],
+        (401, {"error": "expired"}),
+        (200, {"access_token": "fresh-token", "refresh_token": "refresh-2"}),
+        (202, None),
     )
     guardados: list = []
 
@@ -264,7 +230,7 @@ async def test_a_refresh_reaches_the_host_so_it_can_be_stored(monkeypatch, crede
 
 async def test_a_call_that_worked_has_nothing_to_hand_off(monkeypatch, credentials):
     """No refresh, no write: the stored credential is still the good one."""
-    _patch_transport(monkeypatch, responses=[(202, None)])
+    replay_http(monkeypatch, (202, None))
     guardados: list = []
 
     async def store(creds):
@@ -281,10 +247,7 @@ async def test_a_dead_grant_is_told_apart_from_a_passing_failure(monkeypatch, cr
     """invalid_grant is final: retrying cannot fix it, only the owner can."""
     from q99_utils.integrations.core import CredentialExpired
 
-    _patch_transport(
-        monkeypatch,
-        responses=[(401, {"error": "expired"}), (400, {"error": "invalid_grant"})],
-    )
+    replay_http(monkeypatch, (401, {"error": "expired"}), (400, {"error": "invalid_grant"}))
 
     with pytest.raises(CredentialExpired):
         await GraphMailClient(credentials).send_mail(
@@ -295,12 +258,7 @@ async def test_a_dead_grant_is_told_apart_from_a_passing_failure(monkeypatch, cr
 async def test_a_provider_outage_disconnects_nobody(monkeypatch, credentials):
     """Reading a Microsoft outage as a revoked grant would throw people out of
     their own integration."""
-    from q99_utils.integrations.core import CredentialExpired
-
-    _patch_transport(
-        monkeypatch,
-        responses=[(401, {"error": "expired"}), (500, {"error": "server_error"})],
-    )
+    replay_http(monkeypatch, (401, {"error": "expired"}), (500, {"error": "server_error"}))
 
     with pytest.raises(httpx.HTTPStatusError):
         await GraphMailClient(credentials).send_mail(

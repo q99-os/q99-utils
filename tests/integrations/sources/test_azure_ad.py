@@ -11,52 +11,10 @@ import pytest
 
 from q99_utils.integrations.core.exceptions import CredentialValidationError
 from q99_utils.integrations.core.registry import get_integration_class
-from q99_utils.integrations.sources.azure_ad import (
-    GRAPH_GROUPS_URL,
-    AzureADIntegration,
-)
+from q99_utils.integrations.sources.azure_ad import GRAPH_GROUPS_URL, AzureADIntegration
 from q99_utils.enums import SourceEnum
 from q99_utils.models import OnboardingData
-
-TOKEN_URL_FRAGMENT = "login.microsoftonline.com"
-
-
-def _patch_transport(monkeypatch, *, token_result, groups_result=None) -> None:
-    """Swap httpx.AsyncClient for one replaying canned token/groups outcomes.
-
-    Each ``*_result`` is either an ``httpx.Response`` to return or an exception
-    to raise.
-    """
-
-    def _deliver(result):
-        if isinstance(result, BaseException):
-            raise result
-        return result
-
-    class FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc_info):
-            return False
-
-        async def post(self, url, **kwargs):
-            assert TOKEN_URL_FRAGMENT in url
-            return _deliver(token_result)
-
-        async def get(self, url, **kwargs):
-            assert url == GRAPH_GROUPS_URL
-            return _deliver(groups_result)
-
-    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
-
-
-def _response(status_code: int, *, url: str, json=None) -> httpx.Response:
-    return httpx.Response(status_code, json=json, request=httpx.Request("POST", url))
-
+from tests.integrations.fakes import replay_http
 
 @pytest.fixture
 def integration() -> AzureADIntegration:
@@ -74,19 +32,16 @@ def credentials() -> OnboardingData:
 
 
 async def test_valid_credentials_pass_silently(monkeypatch, integration, credentials):
-    _patch_transport(
-        monkeypatch,
-        token_result=_response(200, url=TOKEN_URL_FRAGMENT, json={"access_token": "tok"}),
-        groups_result=_response(200, url=GRAPH_GROUPS_URL, json={"value": []}),
-    )
+    requests = replay_http(monkeypatch, (200, {"access_token": "tok"}), (200, {"value": []}))
+
     assert await integration.test_connection(credentials) is None
+    assert requests[0].url.host == "login.microsoftonline.com"
+    assert requests[1].method == "GET"
+    assert str(requests[1].url).startswith(f"{GRAPH_GROUPS_URL}?")
 
 
 async def test_bad_secret_raises_credential_validation_error(monkeypatch, integration, credentials):
-    _patch_transport(
-        monkeypatch,
-        token_result=_response(401, url=TOKEN_URL_FRAGMENT, json={"error": "invalid_client"}),
-    )
+    replay_http(monkeypatch, (401, {"error": "invalid_client"}))
 
     with pytest.raises(CredentialValidationError) as exc_info:
         await integration.test_connection(credentials)
@@ -98,11 +53,7 @@ async def test_bad_secret_raises_credential_validation_error(monkeypatch, integr
 async def test_missing_graph_permission_raises_credential_validation_error(
     monkeypatch, integration, credentials
 ):
-    _patch_transport(
-        monkeypatch,
-        token_result=_response(200, url=TOKEN_URL_FRAGMENT, json={"access_token": "tok"}),
-        groups_result=_response(403, url=GRAPH_GROUPS_URL, json={"error": "Forbidden"}),
-    )
+    replay_http(monkeypatch, (200, {"access_token": "tok"}), (403, {"error": "Forbidden"}))
 
     with pytest.raises(CredentialValidationError) as exc_info:
         await integration.test_connection(credentials)
@@ -115,14 +66,14 @@ async def test_network_failure_is_a_credential_error_not_a_raw_httpx_error(
 ):
     # Previously only HTTPStatusError was caught, so a timeout escaped as a
     # raw httpx error and surfaced to the caller as a 500.
-    _patch_transport(monkeypatch, token_result=httpx.ConnectTimeout("unreachable"))
+    replay_http(monkeypatch, httpx.ConnectTimeout("unreachable"))
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(credentials)
 
 
 async def test_error_is_framework_agnostic(monkeypatch, integration, credentials):
-    _patch_transport(monkeypatch, token_result=httpx.ConnectError("down"))
+    replay_http(monkeypatch, httpx.ConnectError("down"))
 
     with pytest.raises(CredentialValidationError) as exc_info:
         await integration.test_connection(credentials)
