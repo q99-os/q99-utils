@@ -13,7 +13,7 @@ endpoints Teams needs and the shape of a ``chatMessage``.
 from __future__ import annotations
 
 import re
-from html import unescape
+from html import escape, unescape
 from typing import Any, Dict, List, Optional
 
 from q99_utils.integrations.core import (
@@ -56,9 +56,9 @@ MEMBER_TYPE = "#microsoft.graph.aadUserConversationMember"
 OWNER_ROLE = "owner"
 
 
-def message_body(text: str, *, content_type: str = HTML_CONTENT) -> Dict[str, Any]:
+def message_body(text: str) -> Dict[str, Any]:
     """A Graph ``chatMessage`` body. Teams spells the type lowercase."""
-    return {"body": {"contentType": content_type, "content": text}}
+    return {"body": {"contentType": HTML_CONTENT, "content": escape(text, quote=False).replace("\n", "<br>")}}
 
 
 def _plain(body: Optional[Dict[str, Any]]) -> str:
@@ -150,12 +150,10 @@ class TeamsClient(DelegatedGraphClient):
         )
         return _named(payload.get("value") or [])
 
-    async def send_channel_message(
-        self, *, team_id: str, channel_id: str, text: str, content_type: str = HTML_CONTENT
-    ) -> Dict[str, Any]:
+    async def send_channel_message(self, *, team_id: str, channel_id: str, text: str) -> Dict[str, Any]:
         return await self.post(
             CHANNEL_MESSAGES.format(team_id=team_id, channel_id=channel_id),
-            body=message_body(text, content_type=content_type),
+            body=message_body(text),
         )
 
     async def channel_messages(
@@ -297,13 +295,11 @@ class TeamsClient(DelegatedGraphClient):
             raise IntegrationError(f"Microsoft Graph opened no chat with {address}")
         return chat_id
 
-    async def send_direct_message(
-        self, *, address: str, text: str, content_type: str = HTML_CONTENT
-    ) -> Dict[str, Any]:
+    async def send_direct_message(self, *, address: str, text: str) -> Dict[str, Any]:
         chat_id = await self.direct_chat(address)
         return await self.post(
             CHAT_MESSAGES.format(chat_id=chat_id),
-            body=message_body(text, content_type=content_type),
+            body=message_body(text),
         )
 
 

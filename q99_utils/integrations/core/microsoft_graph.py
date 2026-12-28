@@ -46,7 +46,6 @@ async def request_graph_token(
     tenant_id: str,
     client_id: str,
     client_secret: str,
-    timeout: int = DEFAULT_TIMEOUT,
 ) -> Dict[str, Any]:
     """The whole client-credentials token response.
 
@@ -61,7 +60,7 @@ async def request_graph_token(
         "scope": GRAPH_SCOPE,
     }
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
         response = await client.post(
             TOKEN_URL_TEMPLATE.format(tenant_id=tenant_id), data=token_data
         )
@@ -76,14 +75,12 @@ async def acquire_graph_token(
     tenant_id: str,
     client_id: str,
     client_secret: str,
-    timeout: int = DEFAULT_TIMEOUT,
 ) -> Optional[str]:
     """Just the access token, for callers that do not cache."""
     payload = await request_graph_token(
         tenant_id=tenant_id,
         client_id=client_id,
         client_secret=client_secret,
-        timeout=timeout,
     )
     return payload.get("access_token")
 
@@ -157,7 +154,6 @@ async def graph_request(
     url: str,
     method: str = "GET",
     json: Optional[Dict[str, Any]] = None,
-    timeout: int = DEFAULT_TIMEOUT,
 ) -> Dict[str, Any]:
     """One Graph call, with the failures callers actually branch on.
 
@@ -169,7 +165,7 @@ async def graph_request(
     if json is not None:
         headers["Content-Type"] = "application/json"
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
         response = await client.request(method, url, headers=headers, json=json)
 
     if response.status_code == status.HTTP_404_NOT_FOUND:
@@ -189,12 +185,11 @@ async def graph_paginate(
     *,
     access_token: str,
     url: str,
-    timeout: int = DEFAULT_TIMEOUT,
 ) -> AsyncIterator[Dict[str, Any]]:
     """Yield every item across Graph's ``@odata.nextLink`` pages."""
     next_url: Optional[str] = url
     while next_url:
-        page = await graph_request(access_token=access_token, url=next_url, timeout=timeout)
+        page = await graph_request(access_token=access_token, url=next_url)
         for item in page.get("value") or []:
             yield item
         next_url = page.get("@odata.nextLink")
@@ -312,6 +307,7 @@ class DelegatedGraphClient:
             refresh_token=creds.refresh_token,
             scopes=self.refresh_scopes,
             source=creds.source,
+            timeout=self._timeout,
         )
         self._token = payload["access_token"]
         creds.api_key = payload["access_token"]

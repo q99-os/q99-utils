@@ -7,6 +7,8 @@ its refresh grant asks for the scopes Teams was consented with.
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import httpx
 import pytest
 
@@ -16,11 +18,13 @@ from q99_utils.integrations.core import (
     DelegatedGraphClient,
     ResourceNotFound,
 )
+from q99_utils.integrations.core import microsoft_graph
 from q99_utils.integrations.sources.teams import (
     CHATS,
     HISTORY_LIMIT,
     HTML_CONTENT,
     JOINED_TEAMS,
+    REQUEST_TIMEOUT,
     SEARCH_LIMIT,
     SEARCH_QUERY,
     TeamsClient,
@@ -159,6 +163,11 @@ def test_turning_teams_on_needs_an_administrator_of_the_tenant():
 
 def test_the_body_uses_the_lowercase_content_type_teams_expects():
     assert message_body("hello") == {"body": {"contentType": HTML_CONTENT, "content": "hello"}}
+
+
+def test_the_text_arrives_as_it_was_written():
+    content = message_body("ROP < 20 & NPT > 5\nSecond line")["body"]["content"]
+    assert content == "ROP &lt; 20 &amp; NPT &gt; 5<br>Second line"
 
 
 # Reads
@@ -493,6 +502,15 @@ async def test_a_refresh_reaches_the_host_so_it_can_be_stored(monkeypatch, crede
     await TeamsClient(credentials, on_refresh=store).joined_teams()
 
     assert stored == [("fresh-token", "refresh-2")]
+
+
+async def test_a_refresh_waits_as_long_as_any_other_request(monkeypatch, credentials):
+    refresh = AsyncMock(return_value={"access_token": "fresh-token"})
+    monkeypatch.setattr(microsoft_graph, "refresh_delegated_token", refresh)
+
+    await TeamsClient(credentials).refresh()
+
+    assert refresh.await_args.kwargs["timeout"] == REQUEST_TIMEOUT
 
 
 async def test_credentials_without_a_token_are_refused_before_any_request():
