@@ -102,9 +102,6 @@ def _integration(
     return integration
 
 
-# ── provider resolution ──────────────────────────────────────────────
-
-
 @pytest.mark.parametrize(
     "source,expected_provider",
     [(SourceEnum.s3, "aws"), (SourceEnum.blob, "azure"), (SourceEnum.gcs, "gcp")],
@@ -134,9 +131,6 @@ def test_reference_splitting(reference, expected):
 def test_prefix_normalisation_strips_slashes_and_space():
     assert BucketIntegration._normalize_prefix("  /docs/reports/  ") == "docs/reports"
     assert BucketIntegration._normalize_prefix("") == ""
-
-
-# ── download ─────────────────────────────────────────────────────────
 
 
 async def test_download_uses_the_provider_from_the_uri_scheme():
@@ -240,9 +234,6 @@ async def test_missing_storage_factory_fails_loudly():
         await integration.get_files_from_path("s3://b/k.txt")
 
 
-# ── discovery ────────────────────────────────────────────────────────
-
-
 async def test_discovery_maps_provider_objects_to_discovered_files():
     factory = FakeStorageFactory(objects=[FakeObject("docs/report.pdf", file_size=42)])
     integration = _integration(factory=factory, store=FakeFileStore())
@@ -316,9 +307,6 @@ async def test_discovery_works_without_a_file_store():
 
     assert len(files) == 1
     assert factory.services[-1].discovery_calls[0]["ingested_paths"] == set()
-
-
-# ── managed bucket ───────────────────────────────────────────────────
 
 
 async def test_managed_bucket_credential_overrides_defaults():

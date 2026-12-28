@@ -82,9 +82,6 @@ async def test_delete_subscription_tolerates_an_empty_body(monkeypatch, integrat
     assert requests[0].method == "DELETE"
 
 
-# Onboarding probe
-
-
 async def test_test_connection_reads_the_mailbox_inbox(monkeypatch, integration, credentials):
     requests = replay_http(monkeypatch, (200, {"id": "inbox", "displayName": "Inbox"}), token="tok")
 
@@ -102,9 +99,6 @@ async def test_test_connection_explains_a_refused_mailbox(monkeypatch, integrati
     message = str(refused.value)
     assert "Microsoft Service" in message and "Mail.ReadWrite" in message and "Access Policy" in message
     assert "tenant_id" not in message  # the admin no longer types the app's keys
-
-
-# Reading the inbox
 
 
 async def test_outlook_lists_inbox_since_and_keeps_file_attachments(monkeypatch, integration, credentials):

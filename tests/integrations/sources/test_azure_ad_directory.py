@@ -1,9 +1,8 @@
 """Directory reads and subscriptions on AzureADIntegration.
 
-These moved out of the user manager, where they were tested against a mocked
-``requests``. The shaping is what matters: pagination followed to the end, only
-groups kept from the heterogeneous ``/memberOf`` collection, emails lowercased,
-a missing resource distinguished from a transient failure.
+The shaping is what matters: pagination followed to the end, only groups kept from
+the heterogeneous ``/memberOf`` collection, emails lowercased, a missing resource
+distinguished from a transient failure.
 """
 
 from __future__ import annotations
@@ -29,9 +28,6 @@ def credentials() -> OnboardingData:
         client_id="client",
         client_secret="secret",
     )
-
-
-# Groups
 
 
 async def test_fetch_all_groups_returns_the_listing_fields(
@@ -150,9 +146,6 @@ async def test_fetch_group_members_lowercases_and_falls_back_to_upn(
     ]
 
 
-# Users
-
-
 async def test_fetch_all_user_emails_skips_users_without_mail(
     monkeypatch, integration, credentials
 ):
@@ -198,9 +191,6 @@ async def test_unknown_user_raises_resource_not_found(monkeypatch, integration, 
 
     with pytest.raises(ResourceNotFound):
         await integration.fetch_user_memberships("nobody@q99.ai", credentials)
-
-
-# Change notifications
 
 
 async def test_create_subscription_posts_the_payload(monkeypatch, integration, credentials):

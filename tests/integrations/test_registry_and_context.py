@@ -29,9 +29,6 @@ class DummySqlIntegration(SqlIntegrationBase):
     SQL_BACKEND = "postgres"
 
 
-# ── registry ─────────────────────────────────────────────────────────
-
-
 def test_decorator_registers_every_declared_source():
     registry = registered_sources()
     assert registry["slack"] is SlackIntegration
@@ -69,9 +66,6 @@ def test_integration_builds_without_a_context():
     assert integration.config.environment == "local"
 
 
-# ── connection registry ──────────────────────────────────────────────
-
-
 def test_in_memory_registry_round_trip():
     registry = InMemoryConnectionRegistry()
     driver = FakeDriver()
@@ -81,9 +75,6 @@ def test_in_memory_registry_round_trip():
     assert registry.get("k") is driver
     assert registry.pop("k") is driver
     assert registry.pop("k") is None  # popping twice must not raise
-
-
-# ── SQL base ─────────────────────────────────────────────────────────
 
 
 def _sql_integration(factory: FakeDriverFactory | None = None) -> DummySqlIntegration:
@@ -187,9 +178,6 @@ async def test_set_live_conn_requires_a_declared_backend():
 
     with pytest.raises(NotImplementedError, match="SQL_BACKEND"):
         await integration.set_live_conn()
-
-
-# ── base interface ───────────────────────────────────────────────────
 
 
 async def test_get_credentials_requires_a_credential_id():

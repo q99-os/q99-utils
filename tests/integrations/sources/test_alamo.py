@@ -33,14 +33,8 @@ def credentials() -> OnboardingData:
     )
 
 
-# Registration
-
-
 def test_alamo_is_registered_for_its_source():
     assert get_integration_class(SourceEnum.alamo) is AlamoIntegration
-
-
-# Request envelope
 
 
 async def test_envelope_carries_version_key_tipo_and_parametros(
@@ -108,9 +102,6 @@ async def test_datetime_arguments_are_formatted_for_the_api(
     assert parametros["fecha_final"] == "2026-06-10 06:00:00"
 
 
-# Base URL resolution
-
-
 async def test_url_is_built_from_the_tenant_name(monkeypatch, integration, credentials):
     requests = replay_http(monkeypatch, (200, {"data": []}))
 
@@ -165,9 +156,6 @@ async def test_credentials_are_loaded_from_user_manager_when_not_supplied(monkey
 
     assert json.loads(requests[-1].content)["apiKey"] == "key-from-um"
     assert str(requests[-1].url).startswith("https://umtenant-api.alamo-analytics.com/")
-
-
-# Responses
 
 
 async def test_the_data_array_is_returned(monkeypatch, integration, credentials):
@@ -297,9 +285,6 @@ async def test_action_hub_rejects_entity_names_without_an_entity_type(
             entity_names=["POZO-001"],
             data=credentials,
         )
-
-
-# Credential validation
 
 
 async def test_test_connection_accepts_a_working_credential(

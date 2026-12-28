@@ -42,9 +42,6 @@ def credentials() -> OnboardingData:
     )
 
 
-# Outlook payloads
-
-
 def test_recipient_list_drops_blanks():
     assert recipient_list(["a@q99.ai", "", None]) == [
         {"emailAddress": {"address": "a@q99.ai"}}
@@ -100,9 +97,6 @@ def test_attachment_content_type_is_optional():
     assert file_attachment(**ATTACHMENT, content_type="text/plain")["contentType"] == "text/plain"
 
 
-# Gmail payloads
-
-
 def test_header_join_drops_blanks():
     assert header_join(["a@q99.ai", "", "b@q99.ai"]) == "a@q99.ai, b@q99.ai"
 
@@ -141,9 +135,6 @@ def test_raw_message_keeps_the_html_part():
 
     html = [p for p in parsed.walk() if p.get_content_type() == "text/html"]
     assert html and html[0].get_payload(decode=True) == b"<b>hi</b>"
-
-
-# Delivery
 
 
 def test_client_needs_an_access_token():

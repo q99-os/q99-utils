@@ -1,9 +1,4 @@
-"""SlackIntegration.api_status.
-
-Covers the failure modes the old implementation got wrong: it caught an
-exception httpx never raises, and trusted the status code even though Slack
-reports auth failures with 200 + ``ok: false``.
-"""
+"""SlackIntegration.api_status."""
 
 from __future__ import annotations
 

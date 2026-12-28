@@ -48,9 +48,6 @@ def credentials() -> OnboardingData:
     )
 
 
-# The contract with the consent
-
-
 def test_teams_refreshes_with_the_scopes_it_was_consented_with():
     """The set the refresh grant asks for has to be the set the person agreed to.
 
@@ -110,9 +107,6 @@ def test_turning_teams_on_needs_an_administrator_of_the_tenant():
     assert "ChannelMessage.Read.All" in DELEGATED_TEAMS_SCOPES
 
 
-# Payloads
-
-
 def test_the_body_uses_the_lowercase_content_type_teams_expects():
     assert message_body("hello") == {"body": {"contentType": HTML_CONTENT, "content": "hello"}}
 
@@ -120,9 +114,6 @@ def test_the_body_uses_the_lowercase_content_type_teams_expects():
 def test_the_text_arrives_as_it_was_written():
     content = message_body("ROP < 20 & NPT > 5\nSecond line")["body"]["content"]
     assert content == "ROP &lt; 20 &amp; NPT &gt; 5<br>Second line"
-
-
-# Reads
 
 
 async def test_joined_teams_are_listed_with_their_ids(monkeypatch, credentials):
@@ -155,9 +146,6 @@ async def test_a_missing_team_is_a_resource_not_found(monkeypatch, credentials):
 
     with pytest.raises(ResourceNotFound):
         await TeamsClient(credentials).channels("nope")
-
-
-# Finding someone
 
 
 async def test_finding_someone_searches_instead_of_prefix_matching(monkeypatch, credentials):
@@ -194,9 +182,6 @@ async def test_an_empty_query_asks_graph_nothing(monkeypatch, credentials):
 
     assert await TeamsClient(credentials).find_people("   ") == []
     assert requests == []
-
-
-# Writes
 
 
 async def test_a_channel_message_goes_to_that_channel_with_the_text(monkeypatch, credentials):
@@ -239,9 +224,6 @@ async def test_a_direct_message_to_a_stranger_says_so(monkeypatch, credentials):
         await TeamsClient(credentials).send_direct_message(address="nadie@q99.ai", text="hello")
 
     assert "nadie@q99.ai" in str(raised.value)
-
-
-# Reading
 
 
 def _wrote(who: str, at: str, content: str, **extra) -> dict:

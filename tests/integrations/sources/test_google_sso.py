@@ -56,9 +56,6 @@ def test_the_same_probe_serves_the_company_oauth_app():
     )
 
 
-# The two documented outcomes
-
-
 async def test_invalid_grant_means_the_credentials_are_good(
     monkeypatch, integration, credentials
 ):
@@ -73,9 +70,6 @@ async def test_invalid_client_is_rejected(monkeypatch, integration, credentials)
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(credentials)
-
-
-# The probe request itself
 
 
 async def test_probe_posts_the_client_credentials_to_googles_token_endpoint(

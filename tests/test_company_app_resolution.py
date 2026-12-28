@@ -71,7 +71,6 @@ async def test_it_asks_for_the_app_the_source_actually_runs_against():
 
 @pytest.mark.asyncio
 async def test_without_a_provider_nothing_changes():
-    """A deployment that never wires one keeps working exactly as before."""
     resolved = await _integration().with_company_app(_stored())
 
     assert resolved.client_secret == "stored-secret"

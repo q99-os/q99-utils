@@ -92,9 +92,6 @@ async def test_mailbox_address_comes_from_the_profile(monkeypatch, integration, 
     assert str(requests[0].url) == "https://gmail.googleapis.com/gmail/v1/users/me/profile"
 
 
-# Reading the inbox
-
-
 def _b64url(content: bytes) -> str:
     return base64.urlsafe_b64encode(content).decode()
 

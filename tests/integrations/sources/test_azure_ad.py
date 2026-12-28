@@ -1,7 +1,6 @@
 """AzureADIntegration.test_connection.
 
-It used to raise ``fastapi.HTTPException`` directly, tying the library to a web
-framework. Now it raises ``CredentialValidationError`` and the host maps it.
+It raises ``CredentialValidationError`` and the host maps it.
 """
 
 from __future__ import annotations
@@ -64,8 +63,6 @@ async def test_missing_graph_permission_raises_credential_validation_error(
 async def test_network_failure_is_a_credential_error_not_a_raw_httpx_error(
     monkeypatch, integration, credentials
 ):
-    # Previously only HTTPStatusError was caught, so a timeout escaped as a
-    # raw httpx error and surfaced to the caller as a 500.
     replay_http(monkeypatch, httpx.ConnectTimeout("unreachable"))
 
     with pytest.raises(CredentialValidationError):
