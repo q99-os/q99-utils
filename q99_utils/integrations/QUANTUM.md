@@ -285,7 +285,7 @@ Why it works this way:
   first means we never have to read MQT's error text.
 - **MQT reports failures as three kinds of Python error:** `RuntimeError` for
   most, `ValueError` for "invalid argument" and `IndexError` for "out of range".
-  `_DEVICE_ERRORS` in `qdmi.py` catches exactly those three, and turns them into
+  `_MQT_ERRORS` in `qdmi.py` catches exactly those three, and turns them into
   an `IntegrationError` that names the device (and the job, for calls about a
   job) and keeps MQT's message.
 - **A wrong `shots` value is the caller's mistake,** so it's a plain
@@ -330,8 +330,8 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
   - `DriverWithABrokenDevice`: MQT's real driver plus one installed device that
     fails when it's opened. MQT can only add a real broken device before it's
     first used.
-  - **Stand-ins for MQT's devices and jobs** (`mqt_job` and
-    `device_that_hands_out` in `test_qdmi.py`), for what DDSIM never does:
+  - **Stand-ins for MQT's devices and jobs** (`stand_in_mqt_job` and
+    `stand_in_device_that_hands_out` in `test_qdmi.py`), for what DDSIM never does:
     two devices that hand out the same job id (DDSIM's are random), a device
     that refuses a job, a vendor that stops answering, a job that ends just
     as it's cancelled, a done job whose counts can't be read, and a running
