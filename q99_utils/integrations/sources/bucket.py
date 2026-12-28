@@ -62,9 +62,6 @@ class BucketIntegration(SourceIntegrationInterface):
 
     # Credential helpers
 
-    async def get_access_token(self):
-        ...
-
     def _storage(self, provider: str, with_credentials: bool = True) -> StorageService:
         factory = self.context.storage_factory
         if factory is None:
@@ -152,8 +149,6 @@ class BucketIntegration(SourceIntegrationInterface):
         file_path: str,
         metadata: Dict[str, Any] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
         await self._load_external_config()
 
@@ -174,11 +169,7 @@ class BucketIntegration(SourceIntegrationInterface):
 
     # File discovery (used during onboarding)
 
-    async def files_discovery(
-        self,
-        bucket_name: Optional[str] = None,
-        prefix: str = "",
-    ) -> Tuple[List[DiscoveredFile], None]:
+    async def files_discovery(self) -> Tuple[List[DiscoveredFile], None]:
 
         await self._load_external_config()
         store = self.context.file_store
@@ -191,14 +182,8 @@ class BucketIntegration(SourceIntegrationInterface):
         else:
             ingested_paths = set()
 
-        resolved_bucket = bucket_name or self.bucket_name
-
-        if prefix:
-            prefixes_to_scan = [prefix]
-        else:
-            creds = await self.get_credentials()
-            configured_prefixes = creds.root_folders or []
-            prefixes_to_scan = configured_prefixes if configured_prefixes else [""]
+        creds = await self.get_credentials()
+        prefixes_to_scan = creds.root_folders or [""]
 
         all_discovered: List[DiscoveredFile] = []
         cloud_storage = self._storage(self.cloud_provider)
@@ -217,7 +202,7 @@ class BucketIntegration(SourceIntegrationInterface):
 
             try:
                 discovered_objects = await cloud_storage.files_discovery(
-                    resolved_bucket,
+                    self.bucket_name,
                     ingested_paths,
                     latest_modified_at,
                     max_file_size_mb=self.config.upload_max_size_mb,

@@ -141,17 +141,6 @@ async def test_connections_are_keyed_per_credential():
     assert len(factory.calls) == 2
 
 
-async def test_explicit_connection_key_overrides_credential_id():
-    factory = FakeDriverFactory()
-    integration = _sql_integration(factory)
-
-    default = await integration.set_live_conn()
-    scoped = await integration.set_live_conn(connection_key="other")
-
-    assert default is not scoped
-    assert integration.context.connections.get("other") is scoped
-
-
 async def test_close_connection_closes_and_evicts():
     integration = _sql_integration()
     driver = await integration.set_live_conn()

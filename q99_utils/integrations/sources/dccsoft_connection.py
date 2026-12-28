@@ -94,8 +94,6 @@ class DccsoftConnectionIntegration(SourceIntegrationInterface):
         try:
             async with httpx.AsyncClient(timeout=LOGIN_TIMEOUT) as client:
                 await self._login(client, credentials)
-        except CredentialValidationError:
-            raise
         except (httpx.HTTPError, ValueError):
             raise CredentialValidationError(
                 f"{label} connection test failed. Check the API base URL and credentials.",
@@ -155,8 +153,6 @@ class DccsoftConnectionIntegration(SourceIntegrationInterface):
                     if len(body) < page_size:
                         return rows
                     page += 1
-        except IntegrationError:
-            raise
         except (httpx.HTTPError, ValueError):
             raise IntegrationError(f"{label} could not read view '{view}'.") from None
         raise IntegrationError(f"{label} view '{view}' did not end within {MAX_PAGES} pages.")

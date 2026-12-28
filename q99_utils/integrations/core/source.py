@@ -131,8 +131,6 @@ class SourceIntegrationInterface:
         file_path: str,
         metadata: Optional[Dict[str, Any]] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
         raise NotImplementedError
 

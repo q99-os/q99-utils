@@ -117,25 +117,14 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
         file_path: str,
         metadata: Dict[str, Any] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
         """The second door in: a grant can die between the discovery and the download."""
         try:
-            return await self._get_files_from_path(
-                file_path, metadata, config, *args, **kwargs
-            )
+            return await self._get_files_from_path(file_path, metadata)
         except RefreshError as exc:
             translate_refresh_error(exc, source=self.source)
 
-    async def _get_files_from_path(
-        self,
-        file_path: str,
-        metadata: Dict[str, Any] = None,
-        config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
-    ):
+    async def _get_files_from_path(self, file_path: str, metadata: Optional[Dict[str, Any]]):
         credentials: OnboardingData = await self.get_credentials()
         service = await self.get_service(service_name="drive", credentials=credentials)
 
@@ -243,12 +232,11 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                 logger.warning(
                     f"[GoogleDriveIntegration] Changes page token expired for credential='{self.credential_id}' — falling back to full sync"
                 )
-                if self.credential_id:
-                    cursors_local.pop("gdrive_changes_token", None)
+                cursors_local.pop("gdrive_changes_token", None)
                 token_expired = True
                 new_token = None
 
-            if new_token and self.credential_id:
+            if new_token:
                 cursors_local["gdrive_changes_token"] = new_token
 
         if (not stored_token and not new_roots) or token_expired:

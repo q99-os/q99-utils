@@ -220,11 +220,11 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         async with httpx.AsyncClient(timeout=120) as client:
 
-            async def _graph_get(url: str, params: dict | None = None) -> dict:
+            async def _graph_get(url: str) -> dict:
                 """Rate-limited GET with 429 exponential backoff."""
                 await self._rate_limiter.acquire()
                 for attempt in range(5):
-                    response = await client.get(url, headers=headers, params=params)
+                    response = await client.get(url, headers=headers)
                     if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
                         retry_after = int(response.headers.get("Retry-After", 2 ** attempt))
                         logger.warning(f"[SharepointIntegration] 429 rate-limited, retrying in {retry_after}s")
@@ -367,8 +367,6 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         file_path: str,
         metadata: Optional[Dict[str, Any]] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
         access_token = await self.get_access_token()
         headers = {"Authorization": f"Bearer {access_token}"}
@@ -385,17 +383,15 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         return io.BytesIO(response.content)
 
     @staticmethod
-    def _host(credentials: OnboardingData, fallback: Dict) -> Optional[str]:
+    def _host(credentials: OnboardingData) -> Optional[str]:
         """The tenant's SharePoint hostname, for turning a server-relative path into a URL.
 
         `site_id` is "hostname,site-guid,web-guid", so it carries the host even when tenant_name
         is unset — which it is for a credential onboarded before that field existed.
         """
-        tenant = getattr(credentials, "tenant_name", None) or fallback.get("tenant_name")
-        if tenant:
-            return f"{tenant}.sharepoint.com"
-        site_id = getattr(credentials, "site_id", None) or fallback.get("site_id") or ""
-        head = site_id.split(",")[0]
+        if credentials.tenant_name:
+            return f"{credentials.tenant_name}.sharepoint.com"
+        head = (credentials.site_id or "").split(",")[0]
         return head if "." in head else None
 
     @staticmethod
@@ -419,7 +415,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
     # would otherwise spend a UM credential fetch, a company-app lookup and a token POST per read.
     PATH_SESSION_TTL_S = 300
 
-    async def _path_session(self) -> Tuple[Any, str]:
+    async def _path_session(self) -> Tuple[OnboardingData, str]:
         session = getattr(self, "_session", None)
         if session and session[2] > time.monotonic():
             return session[0], session[1]
@@ -428,11 +424,11 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         self._session = (credentials, access_token, time.monotonic() + self.PATH_SESSION_TTL_S)
         return credentials, access_token
 
-    def _item_url(self, path: str, credentials) -> Optional[str]:
+    def _item_url(self, path: str, credentials: OnboardingData) -> Optional[str]:
         """The driveItem URL for a path, without `/content`."""
         target = path
         if path.startswith("/sites/"):
-            host = self._host(credentials, self.credentials or {})
+            host = self._host(credentials)
             if not host:
                 logger.warning(
                     f"[SharepointIntegration] cannot resolve {path!r}: the credential carries "
@@ -443,8 +439,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         if target.startswith("https://"):
             return f"{GRAPH_BASE_URL}/shares/{self._share_token(target)}/driveItem"
-        site_id = getattr(credentials, "site_id", None) or self.credentials["site_id"]
-        return f"{GRAPH_BASE_URL}/sites/{site_id}/drive/root:/{path.strip('/')}:"
+        return f"{GRAPH_BASE_URL}/sites/{credentials.site_id}/drive/root:/{path.strip('/')}:"
 
     async def _get_by_path(self, path: str, suffix: str) -> Optional[httpx.Response]:
         """GET `{item url}{suffix}`, retrying once with a new token on a 401. None on failure."""

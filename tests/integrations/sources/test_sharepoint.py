@@ -55,11 +55,11 @@ def _patch_transport(monkeypatch, *, response: httpx.Response) -> list:
     return requested
 
 
-def _integration(monkeypatch) -> SharepointIntegration:
+def _integration(monkeypatch, tenant_name=None) -> SharepointIntegration:
     integration = SharepointIntegration.__new__(SharepointIntegration)
 
     async def credentials(*args, **kwargs):
-        return {"site_id": SITE_ID}
+        return SimpleNamespace(site_id=SITE_ID, tenant_name=tenant_name)
 
     async def token(*args, **kwargs):
         return "tok"
@@ -162,9 +162,8 @@ async def test_an_unreachable_url_returns_none_rather_than_raising(monkeypatch):
 async def test_a_server_relative_path_gets_the_tenant_host_from_the_credential(monkeypatch):
     """A definition should not have to repeat the tenant hostname the credential already knows."""
     requested = _patch_transport(monkeypatch, response=httpx.Response(200, content=b"x"))
-    integration = _integration(monkeypatch)
     # deliberately not the host inside SITE_ID, so preferring tenant_name is what makes this pass
-    integration.credentials = {"site_id": SITE_ID, "tenant_name": "vistaoilandgas"}
+    integration = _integration(monkeypatch, tenant_name="vistaoilandgas")
 
     await integration.get_file_by_path("/sites/BI/Lib/Gas Lift/Base de datos.xlsx")
 
@@ -202,7 +201,7 @@ def _counting_session(monkeypatch, integration) -> dict:
 
     async def credentials(*args, **kwargs):
         calls["credentials"] += 1
-        return {"site_id": SITE_ID}
+        return SimpleNamespace(site_id=SITE_ID, tenant_name=None)
 
     async def token(*args, **kwargs):
         return f"tok{calls['credentials']}"
@@ -270,7 +269,6 @@ async def test_the_host_falls_back_to_the_site_id(monkeypatch):
     """site_id is 'hostname,site-guid,web-guid', so it carries the host when tenant_name is unset."""
     requested = _patch_transport(monkeypatch, response=httpx.Response(200, content=b"x"))
     integration = _integration(monkeypatch)
-    integration.credentials = {"site_id": SITE_ID}
 
     await integration.get_file_by_path("/sites/BI/Lib/x.xlsx")
 

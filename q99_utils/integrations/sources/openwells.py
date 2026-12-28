@@ -100,9 +100,6 @@ class OpenWellsIntegration(SourceIntegrationInterface):
             backend_source = SourceEnum(backend.value)
 
             backend_class = get_integration_class(backend_source)
-            if backend_class is None:
-                raise ValueError(f"Unsupported database backend: {backend}")
-
             self._backend_integration = backend_class(
                 source=self.source,
                 um_sdk=self.um_sdk,

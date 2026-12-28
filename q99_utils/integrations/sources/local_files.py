@@ -27,10 +27,7 @@ class LocalFilesIntegration(SourceIntegrationInterface):
         file_path: str,
         metadata: Dict[str, Any] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
-        metadata = metadata or {}
         config = config or {}
         base_path = config.get("path", "")
         resolved_path = Path(base_path) / file_path
