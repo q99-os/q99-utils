@@ -2,7 +2,7 @@
 
 The tests use the real MQT Core and the devices it ships with: the DDSIM
 simulator, which runs jobs, and the mqt.sc.* devices, which only describe a
-chip and refuse jobs. A stub stands in only where MQT can't create the case.
+chip and refuse jobs. A stand-in is used only where MQT can't create the case.
 """
 
 import asyncio
@@ -41,23 +41,29 @@ SLOW = (
 )
 
 
-def mqt_job(job_id: str = "1") -> Job:
-    """A stand-in for MQT's job, for the cases DDSIM can't create. Each test sets what its calls do.
+# For the cases DDSIM can't create, the tests use stand-ins for MQT's jobs and
+# devices. Each test says what the stand-in's calls do, right where you read it:
+#
+#     mqt_job = stand_in_mqt_job()
+#     mqt_job.check.return_value = Job.Status.DONE
+#     mqt_job.get_counts.side_effect = RuntimeError("Getting counts: Out of memory.")
+#
+# They're built with autospec from MQT's own classes, so they only have the
+# methods the real ones have: a misspelled or removed method fails the test.
+# MQT's methods are compiled, so the arguments they get aren't checked.
 
-    Built with autospec from MQT's own ``Job``, so it only has the methods the
-    real job has: a misspelled or removed method fails the test. MQT's methods
-    are compiled, so their arguments aren't checked.
-    """
-    job = create_autospec(Job, instance=True)
-    job.id = job_id
-    return job
+
+def stand_in_mqt_job(job_id: str = "42") -> Job:
+    mqt_job = create_autospec(Job, instance=True)
+    mqt_job.id = job_id
+    return mqt_job
 
 
-def device_that_hands_out(job: Job) -> Device:
-    """A stand-in for an MQT device that takes every OpenQASM 3 job and hands back the job given."""
+def stand_in_device_that_hands_out(mqt_job: Job) -> Device:
+    """Takes every OpenQASM 3 job and hands back ``mqt_job``."""
     device = create_autospec(Device, instance=True)
     device.supported_program_formats.return_value = [ProgramFormat.QASM3]
-    device.submit_job.return_value = job
+    device.submit_job.return_value = mqt_job
     return device
 
 
@@ -82,6 +88,18 @@ def qpu():
 def qpu_with(devices: dict[str, Device]) -> QDMIIntegration:
     """An integration whose installed devices are the ones given, instead of MQT's."""
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=StubDriver(devices))
+
+
+async def submit_to_a_stand_in_device(mqt_job: Job) -> tuple[QDMIIntegration, JobRef]:
+    """Submits a job to a stand-in device that hands back ``mqt_job``. Returns the integration and the JobRef."""
+    qpu = qpu_with({"stand.in.device": stand_in_device_that_hands_out(mqt_job)})
+    job = await qpu.submit("stand.in.device", BELL, shots=10)
+    return qpu, job
+
+
+def name_of(job: JobRef) -> str:
+    """How the integration's errors name a job."""
+    return f"Job {job.vendor_job_id} on {job.device_id}"
 
 
 async def wait_until(qpu, job, expected: JobStatus, timeout_s=30.0):
@@ -137,7 +155,7 @@ async def test_the_result_of_a_failed_job_says_it_failed(qpu):
     job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
     await wait_until(qpu, job, JobStatus.FAILED)
 
-    with pytest.raises(IntegrationError, match=f"Job {job.vendor_job_id} on {SIMULATOR} failed"):
+    with pytest.raises(IntegrationError, match=f"{name_of(job)} failed"):
         await qpu.get_result(job)
 
 
@@ -171,14 +189,14 @@ async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu):
     job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
     await qpu.cancel(job)
 
-    with pytest.raises(IntegrationError, match=f"Job {job.vendor_job_id} on {SIMULATOR} was cancelled"):
+    with pytest.raises(IntegrationError, match=f"{name_of(job)} was cancelled"):
         await qpu.get_result(job)
 
 
 async def test_the_result_of_a_job_that_is_not_done_says_so(qpu):
     job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
 
-    with pytest.raises(IntegrationError, match=f"Job {job.vendor_job_id} on {SIMULATOR} is not done yet"):
+    with pytest.raises(IntegrationError, match=f"{name_of(job)} is not done yet"):
         await qpu.get_result(job)
 
     await qpu.cancel(job)
@@ -206,18 +224,25 @@ async def test_submitting_to_an_unknown_device_is_not_found(qpu):
 
 async def test_two_devices_can_use_the_same_job_id():
     # DDSIM's job ids are random, so only stand-ins can share one.
-    on_a_job, on_b_job = mqt_job("1"), mqt_job("1")
-    on_a_job.check.return_value = on_b_job.check.return_value = Job.Status.DONE
-    on_a_job.get_counts.return_value = {"00": 10}
-    on_b_job.get_counts.return_value = {"11": 10}
-    qpu = qpu_with({"device.a": device_that_hands_out(on_a_job), "device.b": device_that_hands_out(on_b_job)})
+    mqt_job_on_a = stand_in_mqt_job("1")
+    mqt_job_on_a.check.return_value = Job.Status.DONE
+    mqt_job_on_a.get_counts.return_value = {"00": 10}
+    mqt_job_on_b = stand_in_mqt_job("1")
+    mqt_job_on_b.check.return_value = Job.Status.DONE
+    mqt_job_on_b.get_counts.return_value = {"11": 10}
+    qpu = qpu_with(
+        {
+            "device.a": stand_in_device_that_hands_out(mqt_job_on_a),
+            "device.b": stand_in_device_that_hands_out(mqt_job_on_b),
+        }
+    )
 
-    on_a = await qpu.submit("device.a", BELL, shots=10)
-    on_b = await qpu.submit("device.b", BELL, shots=10)
+    job_on_a = await qpu.submit("device.a", BELL, shots=10)
+    job_on_b = await qpu.submit("device.b", BELL, shots=10)
 
-    assert on_a.vendor_job_id == on_b.vendor_job_id
-    assert (await qpu.get_result(on_a)).counts == {"00": 10}
-    assert (await qpu.get_result(on_b)).counts == {"11": 10}
+    assert job_on_a.vendor_job_id == job_on_b.vendor_job_id
+    assert (await qpu.get_result(job_on_a)).counts == {"00": 10}
+    assert (await qpu.get_result(job_on_b)).counts == {"11": 10}
 
 
 async def test_a_job_asked_for_on_another_device_is_not_found(qpu):
@@ -245,12 +270,12 @@ async def test_submitting_to_a_device_that_only_describes_a_chip_says_it_cannot_
 async def test_every_kind_of_refusal_mqt_raises_is_an_integration_error(refusal):
     # No installed device refuses an OpenQASM 3 job from us: DDSIM takes it,
     # and the chip-only devices are stopped before MQT.
-    device = device_that_hands_out(mqt_job())
-    device.submit_job.side_effect = refusal
-    qpu = qpu_with({"device.a": device})
+    refusing_device = stand_in_device_that_hands_out(stand_in_mqt_job())
+    refusing_device.submit_job.side_effect = refusal
+    qpu = qpu_with({"refusing.device": refusing_device})
 
-    with pytest.raises(IntegrationError, match="device.a"):
-        await qpu.submit("device.a", BELL, shots=10)
+    with pytest.raises(IntegrationError, match="refusing.device"):
+        await qpu.submit("refusing.device", BELL, shots=10)
 
 
 @pytest.mark.parametrize(
@@ -263,14 +288,13 @@ async def test_every_kind_of_refusal_mqt_raises_is_an_integration_error(refusal)
 )
 async def test_a_vendor_that_stops_answering_about_a_job_is_an_integration_error(ask_about):
     # DDSIM runs in this process and always answers, so only a stand-in times out.
-    job_at_a_silent_vendor = mqt_job()
-    job_at_a_silent_vendor.check.side_effect = RuntimeError("Checking job status: Timeout.")
-    job_at_a_silent_vendor.get_counts.side_effect = RuntimeError("Getting counts: Timeout.")
-    job_at_a_silent_vendor.cancel.side_effect = RuntimeError("Cancelling job: Timeout.")
-    qpu = qpu_with({"device.a": device_that_hands_out(job_at_a_silent_vendor)})
-    job = await qpu.submit("device.a", BELL, shots=10)
+    mqt_job = stand_in_mqt_job()
+    mqt_job.check.side_effect = RuntimeError("Checking job status: Timeout.")
+    mqt_job.get_counts.side_effect = RuntimeError("Getting counts: Timeout.")
+    mqt_job.cancel.side_effect = RuntimeError("Cancelling job: Timeout.")
+    qpu, job = await submit_to_a_stand_in_device(mqt_job)
 
-    with pytest.raises(IntegrationError, match="Job 1 on device.a.*Timeout"):
+    with pytest.raises(IntegrationError, match=f"{name_of(job)} .*Timeout"):
         await ask_about(qpu, job)
 
 
@@ -278,11 +302,10 @@ async def test_cancelling_a_job_that_ends_while_being_cancelled_leaves_it_as_it_
     # The job ends just before the cancel reaches it, and MQT refuses the
     # cancel as it does for any job that has ended (measured with DDSIM).
     # DDSIM can't be timed this finely.
-    job_that_just_ended = mqt_job()
-    job_that_just_ended.cancel.side_effect = ValueError("Cancelling job: Invalid argument.")
-    job_that_just_ended.check.return_value = Job.Status.DONE
-    qpu = qpu_with({"device.a": device_that_hands_out(job_that_just_ended)})
-    job = await qpu.submit("device.a", BELL, shots=10)
+    mqt_job = stand_in_mqt_job()
+    mqt_job.cancel.side_effect = ValueError("Cancelling job: Invalid argument.")
+    mqt_job.check.return_value = Job.Status.DONE
+    qpu, job = await submit_to_a_stand_in_device(mqt_job)
 
     await qpu.cancel(job)
 
@@ -290,24 +313,23 @@ async def test_cancelling_a_job_that_ends_while_being_cancelled_leaves_it_as_it_
 
 
 async def test_a_running_job_the_vendor_wont_cancel_says_so():
-    running_job = mqt_job()
-    running_job.cancel.side_effect = RuntimeError("Cancelling job: Permission denied.")
-    running_job.check.return_value = Job.Status.RUNNING
-    qpu = qpu_with({"device.a": device_that_hands_out(running_job)})
-    job = await qpu.submit("device.a", BELL, shots=10)
+    mqt_job = stand_in_mqt_job()
+    mqt_job.check.return_value = Job.Status.RUNNING
+    mqt_job.cancel.side_effect = RuntimeError("Cancelling job: Permission denied.")
+    qpu, job = await submit_to_a_stand_in_device(mqt_job)
 
-    with pytest.raises(IntegrationError, match="Job 1 on device.a could not be cancelled.*Permission denied"):
+    with pytest.raises(IntegrationError, match=f"{name_of(job)} could not be cancelled: .*Permission denied"):
         await qpu.cancel(job)
 
 
 async def test_a_done_job_whose_result_cannot_be_read_does_not_say_it_is_not_done():
-    done_job = mqt_job()
-    done_job.check.return_value = Job.Status.DONE
-    done_job.get_counts.side_effect = RuntimeError("Getting counts: Out of memory.")
-    qpu = qpu_with({"device.a": device_that_hands_out(done_job)})
-    job = await qpu.submit("device.a", BELL, shots=10)
+    mqt_job = stand_in_mqt_job()
+    mqt_job.check.return_value = Job.Status.DONE
+    mqt_job.get_counts.side_effect = RuntimeError("Getting counts: Out of memory.")
+    qpu, job = await submit_to_a_stand_in_device(mqt_job)
 
-    with pytest.raises(IntegrationError, match="Job 1 on device.a.*could not be read.*Out of memory"):
+    result_unreadable = f"{name_of(job)} is done, but its result could not be read: .*Out of memory"
+    with pytest.raises(IntegrationError, match=result_unreadable):
         await qpu.get_result(job)
 
 
