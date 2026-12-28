@@ -7,7 +7,7 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
-from mqt.core import qdmi
+from mqt.core.qdmi import Device, builtin_driver
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
@@ -28,12 +28,12 @@ class DriverWithABrokenDevice:
     """
 
     def registered_device_ids(self) -> list[str]:
-        return [*qdmi.builtin_driver.registered_device_ids(), BROKEN]
+        return [*builtin_driver.registered_device_ids(), BROKEN]
 
-    def open_device(self, device_id: str) -> qdmi.Device:
+    def open_device(self, device_id: str) -> Device:
         if device_id == BROKEN:
             raise RuntimeError("Allocating QDMI session: A fatal error.")
-        return qdmi.builtin_driver.open_device(device_id)
+        return builtin_driver.open_device(device_id)
 
 
 def our_log_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:

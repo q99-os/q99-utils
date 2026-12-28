@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from mqt.core import qdmi
+from mqt.core.qdmi import Job, ProgramFormat
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
@@ -52,11 +52,11 @@ class DeviceThatNumbersEveryJobOne:
     def __init__(self, counts: dict[str, int]) -> None:
         self._counts = counts
 
-    def supported_program_formats(self) -> list[qdmi.ProgramFormat]:
-        return [qdmi.ProgramFormat.QASM3]
+    def supported_program_formats(self) -> list[ProgramFormat]:
+        return [ProgramFormat.QASM3]
 
     def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
-        return SimpleNamespace(id="1", check=lambda: qdmi.Job.Status.DONE, get_counts=lambda: self._counts)
+        return SimpleNamespace(id="1", check=lambda: Job.Status.DONE, get_counts=lambda: self._counts)
 
 
 class DeviceThatRefusesWith:
@@ -70,8 +70,8 @@ class DeviceThatRefusesWith:
     def __init__(self, error: Exception) -> None:
         self._error = error
 
-    def supported_program_formats(self) -> list[qdmi.ProgramFormat]:
-        return [qdmi.ProgramFormat.QASM3]
+    def supported_program_formats(self) -> list[ProgramFormat]:
+        return [ProgramFormat.QASM3]
 
     def submit_job(self, program: str, program_format: object, num_shots: int) -> SimpleNamespace:
         raise self._error
@@ -85,7 +85,7 @@ class JobThatStopsAnswering:
 
     id = "1"
 
-    def check(self) -> qdmi.Job.Status:
+    def check(self) -> Job.Status:
         raise RuntimeError("Checking job status: Timeout.")
 
     def get_counts(self) -> dict[str, int]:
@@ -105,14 +105,14 @@ class JobThatEndsJustBeforeItIsCancelled:
     id = "1"
 
     def __init__(self) -> None:
-        self._status = qdmi.Job.Status.RUNNING
+        self._status = Job.Status.RUNNING
 
-    def check(self) -> qdmi.Job.Status:
-        status, self._status = self._status, qdmi.Job.Status.DONE
+    def check(self) -> Job.Status:
+        status, self._status = self._status, Job.Status.DONE
         return status
 
     def cancel(self) -> None:
-        self._status = qdmi.Job.Status.DONE
+        self._status = Job.Status.DONE
         raise ValueError("Cancelling job: Invalid argument.")
 
 
@@ -121,8 +121,8 @@ class JobThatIsDoneButWhoseCountsCannotBeRead:
 
     id = "1"
 
-    def check(self) -> qdmi.Job.Status:
-        return qdmi.Job.Status.DONE
+    def check(self) -> Job.Status:
+        return Job.Status.DONE
 
     def get_counts(self) -> dict[str, int]:
         raise RuntimeError("Getting counts: Out of memory.")
@@ -133,8 +133,8 @@ class RunningJobTheVendorWontCancel:
 
     id = "1"
 
-    def check(self) -> qdmi.Job.Status:
-        return qdmi.Job.Status.RUNNING
+    def check(self) -> Job.Status:
+        return Job.Status.RUNNING
 
     def cancel(self) -> None:
         raise RuntimeError("Cancelling job: Permission denied.")
@@ -154,8 +154,8 @@ class DeviceThatHandsOut:
     def __init__(self, job: StubJob) -> None:
         self._job = job
 
-    def supported_program_formats(self) -> list[qdmi.ProgramFormat]:
-        return [qdmi.ProgramFormat.QASM3]
+    def supported_program_formats(self) -> list[ProgramFormat]:
+        return [ProgramFormat.QASM3]
 
     def submit_job(self, program: str, program_format: object, num_shots: int) -> StubJob:
         return self._job
