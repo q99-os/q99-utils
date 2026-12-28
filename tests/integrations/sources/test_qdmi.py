@@ -12,7 +12,7 @@ import sys
 from unittest.mock import AsyncMock, create_autospec
 
 import pytest
-from mqt.core.qdmi import Device, Job, ProgramFormat
+from mqt.core import qdmi
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
@@ -45,7 +45,7 @@ SLOW = (
 # devices. Each test says what the stand-in's calls do, right where you read it:
 #
 #     mqt_job = stand_in_mqt_job()
-#     mqt_job.check.return_value = Job.Status.DONE
+#     mqt_job.check.return_value = qdmi.Job.Status.DONE
 #     mqt_job.get_counts.side_effect = RuntimeError("Getting counts: Out of memory.")
 #
 # They're built with autospec from MQT's own classes, so they only have the
@@ -53,16 +53,16 @@ SLOW = (
 # MQT's methods are compiled, so the arguments they get aren't checked.
 
 
-def stand_in_mqt_job(job_id: str = "42") -> Job:
-    mqt_job = create_autospec(Job, instance=True)
+def stand_in_mqt_job(job_id: str = "42") -> qdmi.Job:
+    mqt_job = create_autospec(qdmi.Job, instance=True)
     mqt_job.id = job_id
     return mqt_job
 
 
-def stand_in_device_that_hands_out(mqt_job: Job) -> Device:
+def stand_in_device_that_hands_out(mqt_job: qdmi.Job) -> qdmi.Device:
     """Takes every OpenQASM 3 job and hands back ``mqt_job``."""
-    device = create_autospec(Device, instance=True)
-    device.supported_program_formats.return_value = [ProgramFormat.QASM3]
+    device = create_autospec(qdmi.Device, instance=True)
+    device.supported_program_formats.return_value = [qdmi.ProgramFormat.QASM3]
     device.submit_job.return_value = mqt_job
     return device
 
@@ -70,13 +70,13 @@ def stand_in_device_that_hands_out(mqt_job: Job) -> Device:
 class StubDriver:
     """A stub for MQT's driver: the devices given are the installed ones."""
 
-    def __init__(self, devices: dict[str, Device]) -> None:
+    def __init__(self, devices: dict[str, qdmi.Device]) -> None:
         self._devices = devices
 
     def registered_device_ids(self) -> list[str]:
         return list(self._devices)
 
-    def open_device(self, device_id: str) -> Device:
+    def open_device(self, device_id: str) -> qdmi.Device:
         return self._devices[device_id]
 
 
@@ -85,12 +85,12 @@ def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
 
 
-def qpu_with(devices: dict[str, Device]) -> QDMIIntegration:
+def qpu_with(devices: dict[str, qdmi.Device]) -> QDMIIntegration:
     """An integration whose installed devices are the ones given, instead of MQT's."""
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=StubDriver(devices))
 
 
-async def submit_to_a_stand_in_device(mqt_job: Job) -> tuple[QDMIIntegration, JobRef]:
+async def submit_to_a_stand_in_device(mqt_job: qdmi.Job) -> tuple[QDMIIntegration, JobRef]:
     """Submits a job to a stand-in device that hands back ``mqt_job``. Returns the integration and the JobRef."""
     qpu = qpu_with({"stand.in.device": stand_in_device_that_hands_out(mqt_job)})
     job = await qpu.submit("stand.in.device", BELL, shots=10)
@@ -225,10 +225,10 @@ async def test_submitting_to_an_unknown_device_is_not_found(qpu):
 async def test_two_devices_can_use_the_same_job_id():
     # DDSIM's job ids are random, so only stand-ins can share one.
     mqt_job_on_a = stand_in_mqt_job("1")
-    mqt_job_on_a.check.return_value = Job.Status.DONE
+    mqt_job_on_a.check.return_value = qdmi.Job.Status.DONE
     mqt_job_on_a.get_counts.return_value = {"00": 10}
     mqt_job_on_b = stand_in_mqt_job("1")
-    mqt_job_on_b.check.return_value = Job.Status.DONE
+    mqt_job_on_b.check.return_value = qdmi.Job.Status.DONE
     mqt_job_on_b.get_counts.return_value = {"11": 10}
     qpu = qpu_with(
         {
@@ -304,7 +304,7 @@ async def test_cancelling_a_job_that_ends_while_being_cancelled_leaves_it_as_it_
     # DDSIM can't be timed this finely.
     mqt_job = stand_in_mqt_job()
     mqt_job.cancel.side_effect = ValueError("Cancelling job: Invalid argument.")
-    mqt_job.check.return_value = Job.Status.DONE
+    mqt_job.check.return_value = qdmi.Job.Status.DONE
     qpu, job = await submit_to_a_stand_in_device(mqt_job)
 
     await qpu.cancel(job)
@@ -314,7 +314,7 @@ async def test_cancelling_a_job_that_ends_while_being_cancelled_leaves_it_as_it_
 
 async def test_a_running_job_the_vendor_wont_cancel_says_so():
     mqt_job = stand_in_mqt_job()
-    mqt_job.check.return_value = Job.Status.RUNNING
+    mqt_job.check.return_value = qdmi.Job.Status.RUNNING
     mqt_job.cancel.side_effect = RuntimeError("Cancelling job: Permission denied.")
     qpu, job = await submit_to_a_stand_in_device(mqt_job)
 
@@ -324,7 +324,7 @@ async def test_a_running_job_the_vendor_wont_cancel_says_so():
 
 async def test_a_done_job_whose_result_cannot_be_read_does_not_say_it_is_not_done():
     mqt_job = stand_in_mqt_job()
-    mqt_job.check.return_value = Job.Status.DONE
+    mqt_job.check.return_value = qdmi.Job.Status.DONE
     mqt_job.get_counts.side_effect = RuntimeError("Getting counts: Out of memory.")
     qpu, job = await submit_to_a_stand_in_device(mqt_job)
 
