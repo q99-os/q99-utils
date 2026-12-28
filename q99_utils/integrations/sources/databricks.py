@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 
 import httpx
 
 from q99_utils.integrations.core import SourceIntegrationInterface, register
 from q99_utils.enums import SourceEnum
+
+POLL_SECONDS = 1
+STATEMENT_TIMEOUT_SECONDS = 600
 
 
 @register(SourceEnum.databricks)
@@ -23,24 +28,11 @@ class DatabricksIntegration(SourceIntegrationInterface):
 
     # Helpers
 
-    @staticmethod
-    def _looks_like_url(value: str) -> bool:
-        v = (value or "").strip().lower()
-        return v.startswith("http://") or v.startswith("https://") or ".databricks." in v
-
-    async def _get_runtime_credentials(self) -> dict:
-        if isinstance(getattr(self, "credentials", None), dict) and self.credentials:
-            return self.credentials
-
-        await self.get_credentials()
-        if not isinstance(getattr(self, "credentials", None), dict):
-            raise ValueError("Databricks credentials are missing or invalid")
-        return self.credentials
-
     async def _get_workspace_and_token(self) -> tuple[str, str]:
-        creds = await self._get_runtime_credentials()
-        host = (creds.get("host") or "").strip()
-        token = (creds.get("api_key") or "").strip()
+        if not self.credentials:
+            await self.get_credentials()
+        host = (self.credentials.get("host") or "").strip()
+        token = (self.credentials.get("api_key") or "").strip()
 
         if not host or not token:
             raise ValueError(
@@ -81,9 +73,7 @@ class DatabricksIntegration(SourceIntegrationInterface):
 
     async def _execute_sql(self, statement: str) -> list[dict]:
         host, token = await self._get_workspace_and_token()
-        creds = await self._get_runtime_credentials()
-        raw_warehouse = (creds.get("url") or "").strip()
-        warehouse_id = self._extract_warehouse_id(str(raw_warehouse))
+        warehouse_id = self._extract_warehouse_id(self.credentials.get("url"))
         if not warehouse_id:
             raise ValueError(
                 "Databricks SQL requires a valid warehouse id in 'url', "
@@ -113,7 +103,11 @@ class DatabricksIntegration(SourceIntegrationInterface):
             state = ((data.get("status") or {}).get("state") or "").upper()
             statement_id = data.get("statement_id")
 
+            deadline = time.monotonic() + STATEMENT_TIMEOUT_SECONDS
             while state in {"PENDING", "RUNNING"} and statement_id:
+                if time.monotonic() > deadline:
+                    raise ValueError(f"Databricks SQL statement did not finish within {STATEMENT_TIMEOUT_SECONDS} seconds")
+                await asyncio.sleep(POLL_SECONDS)
                 poll = await client.get(
                     f"{host}/api/2.0/sql/statements/{statement_id}",
                     headers=headers,
@@ -122,7 +116,7 @@ class DatabricksIntegration(SourceIntegrationInterface):
                 data = poll.json()
                 state = ((data.get("status") or {}).get("state") or "").upper()
 
-            if state not in {"SUCCEEDED", ""}:
+            if state != "SUCCEEDED":
                 raise ValueError(f"Databricks SQL statement failed with state={state}")
 
             manifest = (data.get("manifest") or {}).get("schema") or {}
