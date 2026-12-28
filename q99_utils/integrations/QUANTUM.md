@@ -43,6 +43,10 @@ Why it's split like this:
 - **The driver is handed in, not hard-coded.** Almost always it's MQT's real
   driver, in tests too. A test hands in a small stub only for the rare case
   MQT can't create on demand (see [Tests](#tests)).
+- **Two small helpers inside `qdmi.py` each own one job.** `InstalledDevices`
+  opens devices through the driver, and describes them or submits to them.
+  `JobsSubmittedHere` keeps the jobs this integration submitted, to find them
+  again. Opening a device and finding a job each happen in one place.
 
 ### What the adapter needs from MQT
 
@@ -67,6 +71,7 @@ classDiagram
         id str
         check() status
         get_counts() dict
+        cancel()
     }
     QDMIDriver --> QDMIDevice : opens
     QDMIDevice --> Job : creates
@@ -178,10 +183,22 @@ sequenceDiagram
     end
 
     Host->>Q: get_result(JobRef)
+    Q->>D: check()
+    D-->>Q: DONE
     Q->>D: get_counts()
     D-->>Q: counts, e.g. 00 seen 51 times, 11 seen 49 times
     Q-->>Host: JobResult
 ```
+
+`get_result` checks the job's status before reading its counts, so its error
+can say why there is no result: the job failed, was cancelled, or isn't done
+yet.
+
+`cancel(JobRef)` stops a job that is still on its way. Cancelling a job that has
+already ended (DONE, FAILED or CANCELED) does nothing and raises nothing: the
+host may cancel late. The integration doesn't check first. It asks MQT to
+cancel, and only if MQT refuses does it ask how the job is doing. A job can end
+between a check and a cancel, so checking first would still fail now and then.
 
 ### The states a job goes through
 
@@ -209,9 +226,13 @@ these, so the host always sees the same seven.
   hand out the same job id, so the id alone isn't enough.
 - **Results use Qiskit's bit order:** the rightmost character is qubit 0. For
   example, flipping only qubit 0 gives `"01"`.
-- **Jobs live in memory only.** The integration remembers the jobs it submitted,
-  but a restart or a new instance forgets them. Finding jobs again after a
-  restart is SCRUM-853.
+- **A failed program isn't refused at submit.** DDSIM accepts a malformed
+  program, and the job then ends FAILED. The host learns it from `get_status`.
+- **Only a DONE job has a result.** `get_result` on a job that failed, was
+  cancelled, or isn't done yet raises an error that says which of the three.
+- **Jobs live in memory only.** `JobsSubmittedHere` remembers the jobs this
+  integration submitted, but a restart or a new instance forgets them. Finding
+  a job again by its id, with the caller's credentials, is a later ticket.
 
 ---
 
@@ -225,12 +246,18 @@ do next.
 |---|---|---|---|
 | The device id isn't installed | `ResourceNotFound` | No QDMI device 'does.not.exist'. | Stop asking for it; retrying won't help. |
 | The device is installed but won't open (for example Braket without credentials) | `IntegrationError` | QDMI device 'amazon.braket.sv1' could not be opened: … | Fix the device or its setup, then retry. |
-| The device refuses the job (for example a chip that can't run jobs) | `IntegrationError` | QDMI device 'mqt.sc.iqm.garnet' did not accept the job: Setting programs | Pick another device, or fix the program. |
+| The device only describes a chip (`runnable` is false) | `IntegrationError` | QDMI device 'mqt.sc.iqm.garnet' only describes a chip: it can't run jobs. | Pick a device that can run jobs. |
+| The device refuses the job | `IntegrationError` | QDMI device 'x' did not accept the job: … | Pick another device, or fix the program. |
 | `shots` is 0 or negative | `ValueError` | shots must be positive, got 0 | Fix the call. Nothing was sent to the device. |
 | A job this integration never submitted | `ResourceNotFound` | No job x on mqt.ddsim.default. | See the note below. |
+| The result of a job that isn't DONE | `IntegrationError` | Job x on mqt.ddsim.default failed: it has no result. (or "was cancelled", "is not done yet") | Check the status first; only DONE has a result. |
+| A DONE job whose result can't be read | `IntegrationError` | Job x on y is done, but its result could not be read: … | Retry later; the result may still be there. |
+| The vendor doesn't answer about a job (a timeout, say) | `IntegrationError` | Job x on y could not be checked: … | Retry later. |
+| The vendor won't cancel a job that is still running | `IntegrationError` | Job x on y could not be cancelled: … | Check its status; it may still run and cost money. |
 
-All of these come from the real MQT, and their tests use it, except "won't
-open": none of the bundled devices does that. Its test uses MQT's real driver
+Most of these come from the real MQT, and their tests use it. The exceptions
+are "won't open", "refuses the job", and the last three rows about a job: none
+of the bundled devices does them, and DDSIM always answers. Its test uses MQT's real driver
 plus one stub device that fails the way MQT does (checked on 2026-12-19 with a
 real broken device library).
 
@@ -259,12 +286,13 @@ Why it works this way:
 - **MQT reports failures as three kinds of Python error:** `RuntimeError` for
   most, `ValueError` for "invalid argument" and `IndexError` for "out of range".
   `_DEVICE_ERRORS` in `qdmi.py` catches exactly those three, and turns them into
-  an `IntegrationError` that names the device and keeps MQT's message.
+  an `IntegrationError` that names the device (and the job, for calls about a
+  job) and keeps MQT's message.
 - **A wrong `shots` value is the caller's mistake,** so it's a plain
   `ValueError`, and the check happens before anything reaches the device.
 - **A note on "unknown job":** today this only means "this object doesn't have it
   in memory". The job might still be running at the vendor, so don't submit it
-  again. SCRUM-853 makes this clearer.
+  again. Finding a job again by its id is a later ticket.
 
 ---
 
@@ -278,7 +306,10 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
 | A result is read | INFO | job id, device, number of outcomes |
 | Devices are listed | INFO | how many were found, how many can run jobs |
 | A device is left out of the list | WARNING | the device, why, and the traceback |
-| A status is checked | nothing | pollers check often |
+| A job is cancelled | INFO | job id, device |
+| A job to cancel had already ended | INFO | job id, device, how it ended (DONE, FAILED or CANCELED) |
+| A status check finds a job that FAILED | WARNING | job id, device |
+| Any other status check | nothing | pollers check often |
 | Something fails and is raised | nothing | the host gets the error and decides what to log |
 
 ---
@@ -287,7 +318,7 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
 
 | File | What it covers |
 |---|---|
-| `tests/integrations/sources/test_qdmi.py` | Running jobs: submit, status, results, refusals, and their logging |
+| `tests/integrations/sources/test_qdmi.py` | Running jobs: submit, status, results, failures, cancel, refusals, and their logging |
 | `tests/integrations/sources/test_qdmi_devices.py` | The device catalogue: describing, listing, unknown and broken devices, and their logging |
 
 - **The tests use the real MQT.** It runs offline, fast and for free, and its
@@ -301,9 +332,16 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
     first used.
   - `DeviceThatNumbersEveryJobOne`: two devices that hand out the same job id.
     DDSIM's ids are random.
-  - `DeviceThatRefusesWith`: a device that refuses a job with `ValueError` or
-    `IndexError`. MQT raises those for "invalid argument" and "out of range",
-    but nothing our `submit` sends makes DDSIM do it.
+  - `DeviceThatRefusesWith`: a device that refuses a job with `RuntimeError`,
+    `ValueError` or `IndexError`, the three errors MQT raises. Nothing our
+    `submit` sends makes DDSIM refuse.
+  - `DeviceThatHandsOut` and four stub jobs, for what DDSIM, which runs in
+    this process, never does: a vendor that stops answering
+    (`JobThatStopsAnswering`), a job that ends just as it's cancelled
+    (`JobThatEndsJustBeforeItIsCancelled`), a done job whose counts can't be
+    read (`JobThatIsDoneButWhoseCountsCannotBeRead`), and a running job the
+    vendor won't cancel (`RunningJobTheVendorWontCancel`). They raise MQT's
+    error types; the texts copy MQT's style (measured for the cancel refusal).
 - **No fakes that imitate MQT.** An earlier version had them; they kept drifting
   from what MQT really does, and needed tests of their own to stay honest. What
   we assume about MQT itself is checked by the contract tests in SCRUM-854.
@@ -318,7 +356,7 @@ The quantum work is the epic **SCRUM-818**, split into ten tickets:
 |---|---|
 | 851 | A Bell circuit runs on the simulator (the first end-to-end slice) |
 | 852 | The device catalogue (this page's "Devices" section) |
-| 853 | Failed and canceled jobs; finding a job again after a restart |
+| 853 | Failed and cancelled jobs, and cancel |
 | 854 | One bit order everywhere; tests that catch MQT upgrades |
 | 855 | Cost estimates before submitting |
 | 856 | Onboarding a quantum provider in the engine |
