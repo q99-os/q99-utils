@@ -20,8 +20,6 @@ logger = get_logger(__name__)
 @register(SourceEnum.local_files)
 class LocalFilesIntegration(SourceIntegrationInterface):
 
-    # File download (used during ingestion pipeline)
-
     async def get_files_from_path(
         self,
         file_path: str,
@@ -43,8 +41,6 @@ class LocalFilesIntegration(SourceIntegrationInterface):
 
     async def get_access_token(self):
         ...
-
-    # File discovery (used during onboarding)
 
     async def files_discovery(self) -> Tuple[List[DiscoveredFile], None]:
 
@@ -111,8 +107,6 @@ class LocalFilesIntegration(SourceIntegrationInterface):
                     d_files.append(d_file)
 
         return d_files, None
-
-    # Tree browsing
 
     async def list_tree(self, path: str = "") -> Tuple[List[ResourceNode], bool]:
         credentials: OnboardingData = await self.get_credentials()

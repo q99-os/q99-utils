@@ -145,9 +145,6 @@ def _is_invalid_client(response: httpx.Response) -> bool:
     return _error_code(response) == "invalid_client"
 
 
-# Requests
-
-
 async def graph_request(
     *,
     access_token: str,
@@ -193,9 +190,6 @@ async def graph_paginate(
         for item in page.get("value") or []:
             yield item
         next_url = page.get("@odata.nextLink")
-
-
-# Delegated client
 
 
 class DelegatedTokenExpired(RuntimeError):
@@ -288,7 +282,6 @@ class DelegatedGraphClient:
         return self._read(response, method, endpoint)
 
     def _read(self, response: httpx.Response, method: str, endpoint: str) -> Dict[str, Any]:
-        """The one place that decides what a status code means for this client."""
         if response.status_code == status.HTTP_401_UNAUTHORIZED:
             raise DelegatedTokenExpired()
         if response.status_code == status.HTTP_404_NOT_FOUND:

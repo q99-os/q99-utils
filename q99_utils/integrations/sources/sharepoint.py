@@ -60,8 +60,6 @@ class _GraphRateLimiter:
 class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
     _rate_limiter = _GraphRateLimiter(rate=30.0)
 
-    # Permissions
-
     @classmethod
     def _extract_permissions(
         cls,
@@ -182,8 +180,6 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                     group_name_cache[gid] = await self._resolve_group_names(graph_get, gid)
 
         return self._extract_permissions(payload, group_name_cache)
-
-    # File discovery
 
     async def files_discovery(self) -> Tuple[List[DiscoveredFile], dict]:
         store = self.context.file_store
@@ -360,8 +356,6 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         return d_files, cursors_local
 
-    # File download
-
     async def get_files_from_path(
         self,
         file_path: str,
@@ -501,8 +495,6 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         """
         response = await self._get_by_path(path, "/content")
         return io.BytesIO(response.content) if response is not None else None
-
-    # Site metadata
 
     async def get_site_id(self, data: OnboardingData):
         url = f"{GRAPH_BASE_URL}/sites/{data.tenant_name}.sharepoint.com:/sites/{data.site_name}"

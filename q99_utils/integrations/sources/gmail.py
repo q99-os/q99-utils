@@ -27,7 +27,6 @@ SEND_AS_AUTHENTICATED_USER = "me"
 
 
 def header_join(addresses: Optional[Iterable[str]]) -> str:
-    """Addresses as a single header value."""
     return ", ".join(a for a in (addresses or []) if a)
 
 

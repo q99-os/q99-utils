@@ -5,9 +5,6 @@ posting to a channel, and the one it lists for chats is the migration grant, whi
 carries its own approval and per-message billing. So every message leaves under the
 name of whoever connected their account, and what they can reach is what Teams
 already lets them reach.
-
-The transport is the shared delegated client. What lives here is the handful of
-endpoints Teams needs and the shape of a ``chatMessage``.
 """
 
 from __future__ import annotations
@@ -139,12 +136,10 @@ class TeamsClient(DelegatedGraphClient):
     timeout_seconds = REQUEST_TIMEOUT
 
     async def joined_teams(self) -> List[Dict[str, str]]:
-        """The teams this person belongs to."""
         payload = await self.get(JOINED_TEAMS, {"$select": "id,displayName"})
         return _named(payload.get("value") or [])
 
     async def channels(self, team_id: str) -> List[Dict[str, str]]:
-        """The channels of one team."""
         payload = await self.get(
             TEAM_CHANNELS.format(team_id=team_id), {"$select": "id,displayName"}
         )
@@ -159,7 +154,6 @@ class TeamsClient(DelegatedGraphClient):
     async def channel_messages(
         self, *, team_id: str, channel_id: str, limit: int = HISTORY_LIMIT
     ) -> List[Dict[str, str]]:
-        """What was said last in a channel."""
         payload = await self.get(
             CHANNEL_MESSAGES.format(team_id=team_id, channel_id=channel_id),
             {"$top": str(limit)},

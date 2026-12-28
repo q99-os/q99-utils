@@ -243,7 +243,6 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
         return await self._driver.query(sql=self._compile(sql), params=())
 
     async def fetch_events(self, well_id: str) -> list[dict]:
-        """The well's events and their declared codes."""
         sql = "SELECT event_id, event_code FROM DM_EVENT WHERE well_id = ?"
         return await self._driver.query(sql=self._compile(sql), params=(well_id,))
 

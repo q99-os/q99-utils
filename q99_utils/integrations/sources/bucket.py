@@ -60,8 +60,6 @@ class BucketIntegration(SourceIntegrationInterface):
         self._external_loaded: bool = False
         self._external_creds: dict = {}
 
-    # Credential helpers
-
     def _storage(self, provider: str, with_credentials: bool = True) -> StorageService:
         factory = self.context.storage_factory
         if factory is None:
@@ -109,8 +107,6 @@ class BucketIntegration(SourceIntegrationInterface):
             if getattr(creds, "api_key", None):
                 self._external_creds["service_account_json"] = creds.api_key
 
-    # Reference URI helpers
-
     @staticmethod
     def _split_reference(file_path: str) -> Tuple[Optional[str], Optional[str], str]:
         """Split `scheme://container/key` into (scheme, container, key).
@@ -142,8 +138,6 @@ class BucketIntegration(SourceIntegrationInterface):
             return None
         return [resolved_prefix, f"{resolved_prefix}/%"]
 
-    # File download (used during ingestion pipeline)
-
     async def get_files_from_path(
         self,
         file_path: str,
@@ -166,8 +160,6 @@ class BucketIntegration(SourceIntegrationInterface):
             return cloud_storage.download_bites_file(container=bucket_name, key=source_key).read()
 
         return BytesIO(await asyncio.to_thread(download))
-
-    # File discovery (used during onboarding)
 
     async def files_discovery(self) -> Tuple[List[DiscoveredFile], None]:
 

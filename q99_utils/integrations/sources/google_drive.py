@@ -70,8 +70,6 @@ class ChangesTokenExpired(Exception):
 @register(SourceEnum.googledrive)
 class GoogleDriveIntegration(SourceIntegrationInterface):
 
-    # Permissions
-
     @classmethod
     def _extract_permissions(cls, item: Dict[str, Any]) -> List[str]:
         perms = item.get("permissions") or []
@@ -94,8 +92,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
         return sorted(tokens)
 
-    # Auth and client
-
     async def get_access_token(self, data: OnboardingData):
         data = await self.with_company_app(data)
         return Credentials(
@@ -109,8 +105,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
     async def get_service(self, service_name: str, credentials: OnboardingData, version: str = "v3"):
         access = await self.get_access_token(credentials)
         return build(service_name, version, credentials=access)
-
-    # File download
 
     async def get_files_from_path(
         self,
@@ -155,8 +149,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
             return file_buffer
 
         return await asyncio.to_thread(_sync_download)
-
-    # File discovery
 
     async def files_discovery(self) -> Tuple[List[DiscoveredFile], dict]:
         """Guarded, so a revoked Drive is not read as a source that ran out of files."""
@@ -513,8 +505,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
         return None if unresolved else new_token
 
-    # Folder resolution
-
     async def resolve_folder_path(self, service, name_path: str) -> str:
         """Resolve a slash-separated name path like 'Engineering/Reports' into a Drive folder ID.
 
@@ -623,8 +613,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
             raise ValueError(f"Multiple folders named '{folder_name}' found:\n" + "\n".join(folder_info))
 
         return folders[0]["id"]
-
-    # Tree browsing
 
     def _list_folder_children(self, service, folder_id: str) -> List[Dict[str, Any]]:
         """Fetch immediate subfolder metadata for a Drive folder (paginated).

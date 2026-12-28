@@ -26,8 +26,6 @@ class DatabricksIntegration(SourceIntegrationInterface):
     url     : SQL warehouse identifier (id or /sql/1.0/warehouses/<id>)
     """
 
-    # Helpers
-
     async def _get_workspace_and_token(self) -> tuple[str, str]:
         if not self.credentials:
             await self.get_credentials()
@@ -68,8 +66,6 @@ class DatabricksIntegration(SourceIntegrationInterface):
             return value
 
         return ""
-
-    # SQL execution
 
     async def _execute_sql(self, statement: str) -> list[dict]:
         host, token = await self._get_workspace_and_token()
@@ -130,8 +126,6 @@ class DatabricksIntegration(SourceIntegrationInterface):
             for row in rows:
                 output.append({cols[idx]: row[idx] for idx in range(min(len(cols), len(row)))})
             return output
-
-    # Public interface
 
     async def test_connection(self) -> None:
         await self._execute_sql("SELECT 1 AS ok")
