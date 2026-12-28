@@ -75,41 +75,39 @@ class QDMIIntegration(QPUIntegration):
         credentials.
         """
         super().__init__(source=source, um_sdk=um_sdk, context=context)
-        # Live job handles, by device and vendor job id: two devices can hand
-        # out the same job id. They don't survive a restart.
-        self._jobs: dict[tuple[str, str], qdmi.Job] = {}
-        self._driver = driver
+        self._devices = InstalledDevices(driver)
+        self._jobs = JobsSubmittedHere()
 
     async def list_devices(self) -> list[DeviceInfo]:
         """Opens every installed device, one at a time, to describe it."""
-        devices = await asyncio.to_thread(_describe_all, self._driver)
+        devices = await asyncio.to_thread(self._devices.describe_all)
         runnable = sum(device.runnable for device in devices)
         logger.info("Found %s QDMI devices, %s can run jobs", len(devices), runnable)
         return devices
 
     async def get_device(self, device_id: str) -> DeviceInfo:
-        return await asyncio.to_thread(_describe, self._driver, device_id)
+        return await asyncio.to_thread(self._devices.describe, device_id)
 
     async def submit(self, device_id: str, program: str, shots: int) -> JobRef:
         """Send an OpenQASM 3 program. Returns right away, before the program runs."""
         # JobRef checks shots too, but only after the job has reached the device.
         if shots <= 0:
             raise ValueError(f"shots must be positive, got {shots}")
-        job = await asyncio.to_thread(_submit, self._driver, device_id, program, shots)
+        job = await asyncio.to_thread(self._devices.submit, device_id, program, shots)
         ref = JobRef(device_id=device_id, vendor_job_id=str(job.id), shots=shots)
-        self._jobs[(ref.device_id, ref.vendor_job_id)] = job
+        self._jobs.keep(ref, job)
         logger.info("Submitted job %s to %s with %s shots", ref.vendor_job_id, device_id, shots)
         return ref
 
     async def get_status(self, job: JobRef) -> JobStatus:
-        status = await _ask_about(job, "could not be checked", self._job(job).check)
+        status = await _ask_about(job, "could not be checked", self._jobs.find(job).check)
         if status == qdmi.Job.Status.FAILED:
             logger.warning("Job %s on %s failed", job.vendor_job_id, job.device_id)
         return JobStatus(status.name)
 
     async def get_result(self, job: JobRef) -> JobResult:
         """The measurements of a job whose status is DONE."""
-        live_job = self._job(job)
+        live_job = self._jobs.find(job)
         # Checked first: MQT's error for a job without counts doesn't say why.
         status = await _ask_about(job, "could not be checked", live_job.check)
         if status != qdmi.Job.Status.DONE:
@@ -123,7 +121,7 @@ class QDMIIntegration(QPUIntegration):
 
     async def cancel(self, job: JobRef) -> None:
         """Stops the job. A job that has already ended is left as it ended."""
-        live_job = self._job(job)
+        live_job = self._jobs.find(job)
         try:
             await asyncio.to_thread(live_job.cancel)
         except _DEVICE_ERRORS as exc:
@@ -138,12 +136,6 @@ class QDMIIntegration(QPUIntegration):
             return
         logger.info("Cancelled job %s on %s", job.vendor_job_id, job.device_id)
 
-    def _job(self, job: JobRef) -> qdmi.Job:
-        try:
-            return self._jobs[(job.device_id, job.vendor_job_id)]
-        except KeyError:
-            raise ResourceNotFound(f"No job {job.vendor_job_id} on {job.device_id}.") from None
-
 
 async def _ask_about[Answer](job: JobRef, what_went_wrong: str, ask: Callable[[], Answer]) -> Answer:
     """Asks MQT about a job in a worker thread. Its refusals become ``IntegrationError``."""
@@ -153,25 +145,54 @@ async def _ask_about[Answer](job: JobRef, what_went_wrong: str, ask: Callable[[]
         raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {what_went_wrong}: {exc}") from exc
 
 
-def _open(driver: QDMIDriver, device_id: str) -> QDMIDevice:
-    """The opened device. ``ResourceNotFound`` if it isn't installed, ``IntegrationError`` if it won't open."""
-    # Checked against the installed devices, so we never have to read MQT's error text.
-    if device_id not in driver.registered_device_ids():
-        raise ResourceNotFound(f"No QDMI device {device_id!r}.")
-    try:
-        return driver.open_device(device_id)
-    except _DEVICE_ERRORS as exc:
-        raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {exc}") from exc
+class InstalledDevices:
+    """The QDMI devices installed with MQT Core, opened through its driver.
 
+    Every method blocks while MQT opens a device: call them in a worker thread.
+    """
 
-def _describe(driver: QDMIDriver, device_id: str) -> DeviceInfo:
-    device = _open(driver, device_id)
-    return DeviceInfo(
-        id=device_id,
-        name=device.name(),
-        num_qubits=device.qubits_num(),
-        runnable=_can_run_jobs(device),
-    )
+    def __init__(self, driver: QDMIDriver) -> None:
+        self._driver = driver
+
+    def describe(self, device_id: str) -> DeviceInfo:
+        device = self._open(device_id)
+        return DeviceInfo(
+            id=device_id,
+            name=device.name(),
+            num_qubits=device.qubits_num(),
+            runnable=_can_run_jobs(device),
+        )
+
+    def describe_all(self) -> list[DeviceInfo]:
+        """Opens every installed device, one at a time. One that won't open is left out."""
+        devices = []
+        for device_id in self._driver.registered_device_ids():
+            try:
+                devices.append(self.describe(device_id))
+            except IntegrationError as exc:
+                # One broken device mustn't hide the others, but someone should hear about it.
+                logger.warning("Left QDMI device %s out of the list: %s", device_id, exc, exc_info=True)
+        return devices
+
+    def submit(self, device_id: str, program: str, shots: int) -> qdmi.Job:
+        device = self._open(device_id)
+        # Checked first: MQT would refuse with just "Setting programs".
+        if not _can_run_jobs(device):
+            raise IntegrationError(f"QDMI device {device_id!r} only describes a chip: it can't run jobs.")
+        try:
+            return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
+        except _DEVICE_ERRORS as exc:
+            raise IntegrationError(f"QDMI device {device_id!r} did not accept the job: {exc}") from exc
+
+    def _open(self, device_id: str) -> QDMIDevice:
+        """``ResourceNotFound`` if the device isn't installed, ``IntegrationError`` if it won't open."""
+        # Checked against the installed devices, so we never have to read MQT's error text.
+        if device_id not in self._driver.registered_device_ids():
+            raise ResourceNotFound(f"No QDMI device {device_id!r}.")
+        try:
+            return self._driver.open_device(device_id)
+        except _DEVICE_ERRORS as exc:
+            raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {exc}") from exc
 
 
 def _can_run_jobs(device: QDMIDevice) -> bool:
@@ -179,23 +200,21 @@ def _can_run_jobs(device: QDMIDevice) -> bool:
     return qdmi.ProgramFormat.QASM3 in device.supported_program_formats()
 
 
-def _describe_all(driver: QDMIDriver) -> list[DeviceInfo]:
-    devices = []
-    for device_id in driver.registered_device_ids():
+class JobsSubmittedHere:
+    """The live handles of the jobs this integration submitted, to check on them later.
+
+    Kept by device and vendor job id, because two devices can hand out the
+    same job id. They don't survive a restart.
+    """
+
+    def __init__(self) -> None:
+        self._jobs: dict[tuple[str, str], qdmi.Job] = {}
+
+    def keep(self, ref: JobRef, job: qdmi.Job) -> None:
+        self._jobs[(ref.device_id, ref.vendor_job_id)] = job
+
+    def find(self, ref: JobRef) -> qdmi.Job:
         try:
-            devices.append(_describe(driver, device_id))
-        except IntegrationError as exc:
-            # One broken device mustn't hide the others, but someone should hear about it.
-            logger.warning("Left QDMI device %s out of the list: %s", device_id, exc, exc_info=True)
-    return devices
-
-
-def _submit(driver: QDMIDriver, device_id: str, program: str, shots: int) -> qdmi.Job:
-    device = _open(driver, device_id)
-    # Checked first: MQT would refuse with just "Setting programs".
-    if not _can_run_jobs(device):
-        raise IntegrationError(f"QDMI device {device_id!r} only describes a chip: it can't run jobs.")
-    try:
-        return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
-    except _DEVICE_ERRORS as exc:
-        raise IntegrationError(f"QDMI device {device_id!r} did not accept the job: {exc}") from exc
+            return self._jobs[(ref.device_id, ref.vendor_job_id)]
+        except KeyError:
+            raise ResourceNotFound(f"No job {ref.vendor_job_id} on {ref.device_id}.") from None
