@@ -45,7 +45,7 @@ Why it's split like this:
   MQT can't create on demand (see [Tests](#tests)).
 - **Two small helpers inside `qdmi.py` each own one job.** `InstalledDevices`
   opens devices through the driver, and describes them or submits to them.
-  `JobsSubmittedHere` keeps the jobs this integration submitted, to find them
+  `InMemoryJobRegistry` keeps the jobs this integration submitted, to find them
   again. Opening a device and finding a job each happen in one place.
 
 ### What the adapter needs from MQT
@@ -230,7 +230,7 @@ these, so the host always sees the same seven.
   program, and the job then ends FAILED. The host learns it from `get_status`.
 - **Only a DONE job has a result.** `get_result` on a job that failed, was
   cancelled, or isn't done yet raises an error that says which of the three.
-- **Jobs live in memory only.** `JobsSubmittedHere` remembers the jobs this
+- **Jobs live in memory only.** `InMemoryJobRegistry` remembers the jobs this
   integration submitted, but a restart or a new instance forgets them. Finding
   a job again by its id, with the caller's credentials, is SCRUM-936.
 
@@ -330,18 +330,19 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
   - `DriverWithABrokenDevice`: MQT's real driver plus one installed device that
     fails when it's opened. MQT can only add a real broken device before it's
     first used.
-  - `DeviceThatNumbersEveryJobOne`: two devices that hand out the same job id.
-    DDSIM's ids are random.
-  - `DeviceThatRefusesWith`: a device that refuses a job with `RuntimeError`,
-    `ValueError` or `IndexError`, the three errors MQT raises. Nothing our
-    `submit` sends makes DDSIM refuse.
-  - `DeviceThatHandsOut` and four stub jobs, for what DDSIM, which runs in
-    this process, never does: a vendor that stops answering
-    (`JobThatStopsAnswering`), a job that ends just as it's cancelled
-    (`JobThatEndsJustBeforeItIsCancelled`), a done job whose counts can't be
-    read (`JobThatIsDoneButWhoseCountsCannotBeRead`), and a running job the
-    vendor won't cancel (`RunningJobTheVendorWontCancel`). They raise MQT's
-    error types; the texts copy MQT's style (measured for the cancel refusal).
+  - **Stand-ins for MQT's devices and jobs** (`mqt_job` and
+    `device_that_hands_out` in `test_qdmi.py`), for what DDSIM never does:
+    two devices that hand out the same job id (DDSIM's are random), a device
+    that refuses a job, a vendor that stops answering, a job that ends just
+    as it's cancelled, a done job whose counts can't be read, and a running
+    job the vendor won't cancel. Each test sets what the calls do, right where
+    you read it.
+  - They're built with `create_autospec` from MQT's own `Job` and `Device`, so
+    they only have the methods the real ones have: a misspelled or removed
+    method fails the test. MQT's methods are compiled, so their arguments
+    aren't checked. The errors they raise copy MQT's types and texts
+    (measured for the cancel refusal).
+  - Tests check what the host gets back, never which calls were made.
 - **No fakes that imitate MQT.** An earlier version had them; they kept drifting
   from what MQT really does, and needed tests of their own to stay honest. What
   we assume about MQT itself is checked by the contract tests in SCRUM-854.

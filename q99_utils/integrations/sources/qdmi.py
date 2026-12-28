@@ -76,7 +76,7 @@ class QDMIIntegration(QPUIntegration):
         """
         super().__init__(source=source, um_sdk=um_sdk, context=context)
         self._devices = InstalledDevices(driver)
-        self._jobs = JobsSubmittedHere()
+        self._jobs = InMemoryJobRegistry()
 
     async def list_devices(self) -> list[DeviceInfo]:
         """Opens every installed device, one at a time, to describe it."""
@@ -100,7 +100,7 @@ class QDMIIntegration(QPUIntegration):
         return ref
 
     async def get_status(self, job: JobRef) -> JobStatus:
-        status = await _ask_about(job, "could not be checked", self._jobs.find(job).check)
+        status = await _call_mqt_translating_errors(job, self._jobs.find(job).check, "could not be checked")
         if status == qdmi.Job.Status.FAILED:
             logger.warning("Job %s on %s failed", job.vendor_job_id, job.device_id)
         return JobStatus(status.name)
@@ -109,13 +109,15 @@ class QDMIIntegration(QPUIntegration):
         """The measurements of a job whose status is DONE."""
         live_job = self._jobs.find(job)
         # Checked first: MQT's error for a job without counts doesn't say why.
-        status = await _ask_about(job, "could not be checked", live_job.check)
+        status = await _call_mqt_translating_errors(job, live_job.check, "could not be checked")
         if status != qdmi.Job.Status.DONE:
             job_situation = _DESCRIPTION_OF_JOBS_THAT_ENDED_WITHOUT_A_RESULT.get(
                 status, _DESCRIPTION_OF_A_JOB_STILL_ON_ITS_WAY
             )
             raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {job_situation}: it has no result.")
-        counts = await _ask_about(job, "is done, but its result could not be read", live_job.get_counts)
+        counts = await _call_mqt_translating_errors(
+            job, live_job.get_counts, "is done, but its result could not be read"
+        )
         logger.info("Read the result of job %s on %s: %s outcomes", job.vendor_job_id, job.device_id, len(counts))
         return JobResult(counts=dict(counts))
 
@@ -127,7 +129,7 @@ class QDMIIntegration(QPUIntegration):
         except _DEVICE_ERRORS as exc:
             # MQT refuses to cancel a job that has ended, and it may have ended
             # a moment ago, so only now do we ask.
-            status = await _ask_about(job, "could not be checked", live_job.check)
+            status = await _call_mqt_translating_errors(job, live_job.check, "could not be checked")
             if status not in _STATES_OF_A_JOB_THAT_HAS_ENDED:
                 raise IntegrationError(
                     f"Job {job.vendor_job_id} on {job.device_id} could not be cancelled: {exc}"
@@ -137,12 +139,16 @@ class QDMIIntegration(QPUIntegration):
         logger.info("Cancelled job %s on %s", job.vendor_job_id, job.device_id)
 
 
-async def _ask_about[Answer](job: JobRef, what_went_wrong: str, ask: Callable[[], Answer]) -> Answer:
-    """Asks MQT about a job in a worker thread. Its refusals become ``IntegrationError``."""
+async def _call_mqt_translating_errors[Answer](job: JobRef, call: Callable[[], Answer], failure: str) -> Answer:
+    """Runs a blocking MQT call about a job in a worker thread.
+
+    MQT's errors become an ``IntegrationError`` that names the job and its
+    device, says what ``failure`` happened, and keeps MQT's message.
+    """
     try:
-        return await asyncio.to_thread(ask)
+        return await asyncio.to_thread(call)
     except _DEVICE_ERRORS as exc:
-        raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {what_went_wrong}: {exc}") from exc
+        raise IntegrationError(f"Job {job.vendor_job_id} on {job.device_id} {failure}: {exc}") from exc
 
 
 class InstalledDevices:
@@ -200,7 +206,7 @@ def _can_run_jobs(device: QDMIDevice) -> bool:
     return qdmi.ProgramFormat.QASM3 in device.supported_program_formats()
 
 
-class JobsSubmittedHere:
+class InMemoryJobRegistry:
     """The live handles of the jobs this integration submitted, to check on them later.
 
     Kept by device and vendor job id, because two devices can hand out the
