@@ -328,6 +328,7 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
 | `tests/integrations/sources/test_qdmi.py` | Running jobs: submit, status, results, failures, cancel, refusals, and their logging |
 | `tests/integrations/sources/test_qdmi_devices.py` | The device catalogue: describing, listing, unknown and broken devices, and their logging |
 | `tests/integrations/sources/test_mqt_core_contract.py` | What `qdmi.py` relies on MQT to do (see [Contract tests](#contract-tests)) |
+| `tests/integrations/sources/quantum_programs.py` | The device ids and OpenQASM programs the three files share (`SIMULATOR`, `BELL`, `SLOW`, ...) |
 
 - **The tests use the real MQT.** It runs offline, fast and for free, and its
   bundled devices create almost every case for real: DDSIM runs jobs, and
@@ -336,10 +337,10 @@ Through `q99_utils.logger`, under `q99_utils.integrations.sources.qdmi`:
 - **A stub only where MQT can't create the case,** written in the test file
   that needs it:
   - `RealDriverPlus` (in `test_qdmi_devices.py`): MQT's real driver plus extra
-    installed devices, each one a function that opens it. MQT can only add a
-    real extra device before it's first used. The tests add one that fails
-    when it's opened, and one that opens but times out when asked for its
-    name, qubits or formats.
+    installed devices, each one a stand-in device or the error MQT raises when
+    it can't open it. MQT can only add a real extra device before it's first
+    used. The tests add one that fails when it's opened, and one that opens
+    but times out when asked for its name, qubits or formats.
   - **Stand-ins for MQT's devices and jobs** (`stand_in_mqt_job` and
     `stand_in_device_that_hands_out` in `test_qdmi.py`), for what DDSIM never does:
     two devices that hand out the same job id (DDSIM's are random), a device
@@ -403,6 +404,8 @@ in MQT, fix `qdmi.py`, then update the test and this table together.
   about 6 s to run and a cancel stops at once. With H gates only, the qubits
   stay independent and DDSIM finishes in a few milliseconds, so a cancel test
   would race it. Tests that mean "running" wait until the job is RUNNING.
+  The fixtures that hand out such a job (`unfinished_job`, `running_job`)
+  cancel it when the test ends, even if it fails, so it can't keep DDSIM busy.
 
 ## Checks
 
@@ -410,7 +413,7 @@ Run these before committing a change to the quantum code (`core/qpu.py`,
 `sources/qdmi.py`, their tests, or MQT's version). They're for the quantum
 part only: the rest of q99-utils isn't pyright-clean yet.
 
-verify (quantum): `USER_MANAGER_URL=http://um.test uv run pytest -q && uv run pyright q99_utils/integrations/sources/qdmi.py q99_utils/integrations/core/qpu.py tests/integrations/sources/test_qdmi.py tests/integrations/sources/test_qdmi_devices.py tests/integrations/sources/test_mqt_core_contract.py`
+verify (quantum): `USER_MANAGER_URL=http://um.test uv run pytest -q && uv run pyright q99_utils/integrations/sources/qdmi.py q99_utils/integrations/core/qpu.py tests/integrations/sources/test_qdmi.py tests/integrations/sources/test_qdmi_devices.py tests/integrations/sources/test_mqt_core_contract.py tests/integrations/sources/quantum_programs.py`
 
 - The whole suite, because the quantum code shares the registry and the base
   classes with every other integration. It takes about 3 s.
