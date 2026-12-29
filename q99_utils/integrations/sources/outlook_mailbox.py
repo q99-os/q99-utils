@@ -56,8 +56,6 @@ class OutlookMailboxIntegration(MicrosoftGraphAuth, MailboxIntegration):
                 source=str(self.source),
             ) from exc
 
-    # Reading the inbox
-
     async def list_inbox_messages(self, data: OnboardingData, received_after: datetime) -> List[MailMessage]:
         token = await self.get_access_token(data)
         mailbox_url = f"{GRAPH_BASE_URL}/users/{data.mailbox_address}"
@@ -123,8 +121,6 @@ class OutlookMailboxIntegration(MicrosoftGraphAuth, MailboxIntegration):
             access_token=token, url=f"{mailbox_url}/messages/{message_id}/move", method="POST",
             json={"destinationId": self._processed_folder_id},
         )
-
-    # Change notifications
 
     async def create_subscription(
         self,

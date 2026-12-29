@@ -29,7 +29,7 @@ _APP_REJECTED_MESSAGE = (
 
 def _mentions(error: BaseException, code: str) -> bool:
     """Both shapes: Google sends the parsed body when it answers JSON, text when not."""
-    for arg in getattr(error, "args", ()):
+    for arg in error.args:
         if isinstance(arg, dict) and arg.get("error") == code:
             return True
         if isinstance(arg, str) and code in arg:

@@ -41,10 +41,30 @@ class SourceEnum(StrEnum):
     google_sso = "google_sso"
     google_oauth_app = "google_oauth_app"
     microsoft_oauth_app = "microsoft_oauth_app"
+    slack_oauth_app = "slack_oauth_app"
     # Dedicated company mailboxes whose attachments are ingested. Separate from
     # gmail/outlook, which are each user's own send-only mail.
     outlook_mailbox = "outlook_mailbox"
     gmail_mailbox = "gmail_mailbox"
+    # Apps reached through the deployment's app platform (integrations.app_platform.APPS).
+    oracle_fusion_erp = "oracle_fusion_erp"
+    netsuite = "netsuite"
+    odoo = "odoo"
+    sap_ariba = "sap_ariba"
+    coupa = "coupa"
+    workday = "workday"
+    servicenow = "servicenow"
+    jira_cloud = "jira_cloud"
+    airtable = "airtable"
+    notion = "notion"
+    github = "github"
+    box = "box"
+    salesforce = "salesforce"
+    power_bi = "power_bi"
+    notion_oauth_app = "notion_oauth_app"
+    github_oauth_app = "github_oauth_app"
+    box_oauth_app = "box_oauth_app"
+    salesforce_oauth_app = "salesforce_oauth_app"
 
 
 __all__ = ["SourceEnum"]
