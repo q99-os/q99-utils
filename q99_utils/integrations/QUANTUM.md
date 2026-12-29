@@ -380,6 +380,9 @@ in MQT, fix `qdmi.py`, then update the test and this table together.
 | `asking_a_running_job_for_its_counts_raises`, `asking_a_job_that_ended_without_finishing_for_its_counts_raises` | No counts, rather than empty counts, for a job that isn't done | The host could take `{}` for a result |
 | `a_running_job_can_be_cancelled` | `cancel()` stops a running job | `cancel` |
 | `cancelling_a_job_that_has_ended_leaves_it_as_it_ended` | Cancelling late keeps how the job ended (a done or failed job refuses with `ValueError`; a cancelled one raises nothing) | `cancel` reports how the job ended |
+| `jobs_submitted_to_the_same_device_get_different_ids` | Job ids don't repeat on a device, even when it's opened again for each job | `InMemoryJobRegistry` keys jobs by device and id: a repeat would hide the earlier job |
+| `a_job_keeps_working_after_its_device_is_let_go` | A job works on its own once its device object is gone | `submit` opens the device, keeps only the job, and lets the device go |
+| `a_job_answers_from_threads_other_than_the_one_that_submitted_it` | A job can be checked, read and cancelled from any thread | Every MQT call runs in `asyncio.to_thread`, so it lands on whichever worker is free |
 | `ddsim_cannot_find_a_job_by_its_id` | `retrieve_job_by_id` says "Not supported" | Why jobs are kept in memory; when it fails, see SCRUM-936 |
 | `mqt_refuses_only_with_the_errors_qdmi_py_translates` | Refusals are `RuntimeError`, `ValueError` or `IndexError` | Any other type would reach the host raw |
 
@@ -395,6 +398,26 @@ in MQT, fix `qdmi.py`, then update the test and this table together.
   a new error type, and more). A break that only adds things passes them all.
 - **Bit order** is our own promise, so its test is in `test_qdmi.py`:
   `results_use_qiskits_bit_order_where_the_rightmost_bit_is_qubit_0`.
+- **The slow program has to entangle its qubits.** Tests that need a job still
+  running use `SLOW`: 24 qubits with an H and a CX on each, which DDSIM takes
+  about 6 s to run and a cancel stops at once. With H gates only, the qubits
+  stay independent and DDSIM finishes in a few milliseconds, so a cancel test
+  would race it. Tests that mean "running" wait until the job is RUNNING.
+
+## Checks
+
+Run these before committing a change to the quantum code (`core/qpu.py`,
+`sources/qdmi.py`, their tests, or MQT's version). They're for the quantum
+part only: the rest of q99-utils isn't pyright-clean yet.
+
+verify (quantum): `USER_MANAGER_URL=http://um.test uv run pytest -q && uv run pyright q99_utils/integrations/sources/qdmi.py q99_utils/integrations/core/qpu.py tests/integrations/sources/test_qdmi.py tests/integrations/sources/test_qdmi_devices.py tests/integrations/sources/test_mqt_core_contract.py`
+
+- The whole suite, because the quantum code shares the registry and the base
+  classes with every other integration. It takes about 3 s.
+- `USER_MANAGER_URL` only has to be set; nothing calls it.
+- Install the environment with `uv sync --all-extras`. A plain `uv sync`
+  leaves out the extras, and the Google Drive and app platform tests then
+  fail to import.
 
 ---
 
