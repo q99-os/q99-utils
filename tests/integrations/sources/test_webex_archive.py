@@ -954,6 +954,7 @@ async def test_known_transcript_text_edit_is_rediscovered():
     assert found[0].change_kind == "updated"
     assert found[0].content_hash == hashlib.sha256(new_text).hexdigest()
     assert found[0].permissions == [host]
+    assert found[0].source_owner == "host@example.com"
 
 
 @pytest.mark.asyncio

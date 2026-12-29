@@ -364,6 +364,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         return DiscoveredFile(
             name=f"Webex transcript {meeting_id}.txt", reference=ref,
             mime_type="text/plain", file_size=len(encoded), content_hash=digest,
+            source_owner=(permissions[0][6:] if permissions and permissions[0].startswith("email:") else None),
             permissions=permissions, change_kind=ChangeKind.UPDATED,
         )
 
@@ -641,6 +642,8 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                     if _source_permissions(previous.permissions) != permissions:
                         changes.append(DiscoveredFile(
                             name=ref.rsplit("/", 1)[-1], reference=ref,
+                            source_owner=(permissions[0][6:] if permissions and permissions[0].startswith("email:")
+                                          else None),
                             permissions=permissions, change_kind=ChangeKind.PERMISSIONS_CHANGED,
                         ))
                     continue
