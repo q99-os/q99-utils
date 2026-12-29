@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import io
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -20,9 +18,9 @@ from q99_utils.integrations.core.exceptions import (
 )
 from q99_utils.integrations.core.registry import register
 from q99_utils.integrations.core.source import SourceIntegrationInterface
-from q99_utils.integrations.core.change_detection import classify_change, removals
-from q99_utils.integrations.discovery import ChangeKind, DiscoveredFile, ResourceNode
-from q99_utils.models import OnboardingData, PermissionTokens
+from q99_utils.integrations.core.change_detection import removals
+from q99_utils.integrations.discovery import DiscoveredFile, ResourceNode
+from q99_utils.models import OnboardingData
 
 
 ACCOUNTS_HOSTS = frozenset({
@@ -245,10 +243,8 @@ class ZohoCrmIntegration(SourceIntegrationInterface):
             return await client.organization()
 
     async def list_tree(self, path: str = "") -> tuple[list[ResourceNode], bool]:
-        if self.source != SourceEnum.zoho_crm_archive or path:
-            return [], False
-        return [ResourceNode(name=name, path=name, node_type="folder", has_children=False)
-                for name in sorted(LIST_FIELDS)], False
+        # Company indexing cannot preserve Zoho's record and field-level ACLs.
+        return [], False
 
     @staticmethod
     def _document(module: str, record: dict) -> str:
@@ -267,61 +263,13 @@ class ZohoCrmIntegration(SourceIntegrationInterface):
     async def files_discovery(self) -> tuple[list[DiscoveredFile], dict]:
         if self.source != SourceEnum.zoho_crm_archive:
             raise AccessDenied("Only a Zoho CRM Company connection can index records.")
-        credentials = await self.get_credentials()
-        if not (self.credentials or {}).get("is_active", True):
-            raise AccessDenied("Activate Zoho CRM before syncing.")
-        selected = set(credentials.root_folders or [])
-        if not selected <= LIST_FIELDS.keys():
-            raise ValueError("Unknown Zoho CRM data category.")
+        # A Company OAuth grant can read fields that a record recipient cannot.
+        # Remove snapshots from earlier builds and do not create new ones until
+        # the index can enforce both record and field-level source permissions.
         known = (await self.context.file_store.indexed_files(
             credential_id=self.credential_id, source=str(self.source),
         ) if self.context.file_store and self.credential_id else {})
-        changes: list[DiscoveredFile] = []
-        seen: set[str] = set()
-        async with self.session(credentials) as client:
-            org = await client.organization()
-            if credentials.zoho_org_id and str(org["id"]) != str(credentials.zoho_org_id):
-                raise AccessDenied("Zoho CRM is connected to a different organization.")
-            for module in sorted(selected):
-                async for page in client.iter_records(module):
-                    for record in page:
-                        record_id = str(record.get("id") or "")
-                        if not re.fullmatch(r"[0-9]+", record_id):
-                            raise IntegrationError("Zoho CRM returned a record without an ID.")
-                        reference = f"{module}/{record_id}"
-                        seen.add(reference)
-                        digest = hashlib.sha256(self._document(module, record).encode("utf-8")).hexdigest()
-                        permissions = [PermissionTokens.ADMIN_ONLY]
-                        previous = known.get(reference)
-                        kind = (classify_change(
-                            stored_modified_at=previous.source_modified_at,
-                            stored_hash=previous.content_hash, stored_perms=previous.permissions,
-                            content_hash=digest, source_modified_at=None, source_perms=permissions,
-                        ) if previous else ChangeKind.ADDED)
-                        if kind:
-                            changes.append(DiscoveredFile(
-                                name=f"{module} {record_id}.txt", reference=reference,
-                                permissions=permissions, content_hash=digest,
-                                mime_type="text/plain", change_kind=kind,
-                            ))
-        changes.extend(removals(set(known) - seen))
-        return changes, {}
+        return removals(known), {}
 
     async def get_files_from_path(self, file_path: str, metadata=None, config=None, *args, **kwargs):
-        if self.source != SourceEnum.zoho_crm_archive:
-            raise AccessDenied("Only a Zoho CRM Company connection can index records.")
-        try:
-            module, record_id = file_path.split("/", 1)
-        except ValueError:
-            raise ValueError("Invalid Zoho CRM record reference.") from None
-        credentials = await self.get_credentials()
-        if not (self.credentials or {}).get("is_active", True):
-            raise AccessDenied("Zoho CRM is inactive.")
-        if module not in (credentials.root_folders or []):
-            raise AccessDenied("This Zoho CRM data category is not selected for sync.")
-        async with self.session(credentials) as client:
-            org = await client.organization()
-            if credentials.zoho_org_id and str(org["id"]) != str(credentials.zoho_org_id):
-                raise AccessDenied("Zoho CRM is connected to a different organization.")
-            record = await client.record(module, record_id)
-        return io.BytesIO(self._document(module, record).encode("utf-8"))
+        raise AccessDenied("Zoho CRM Company indexing is paused until source permissions can be enforced.")

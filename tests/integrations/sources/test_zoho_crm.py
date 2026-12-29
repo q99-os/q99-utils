@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
@@ -15,7 +14,7 @@ from q99_utils.integrations.sources.zoho_crm import (
 from q99_utils.integrations.core import (
     AccessDenied, AppCredentialExpired, CredentialExpired, IntegrationError, ResourceNotFound,
 )
-from q99_utils.models import OnboardingData, PermissionTokens
+from q99_utils.models import OnboardingData
 
 
 def credentials():
@@ -98,29 +97,22 @@ async def test_org_response_must_identify_one_organization():
 
 
 @pytest.mark.asyncio
-async def test_company_discovery_indexes_records_for_admin_only():
+async def test_company_discovery_removes_old_snapshots_without_reading_crm():
     integration = ZohoCrmIntegration(SourceEnum.zoho_crm_archive, AsyncMock())
     integration.credential_id = "company"
-    integration.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Contacts"], zoho_org_id="org-a"))
-    integration.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value={}))
-    client = SimpleNamespace()
-
-    async def pages(module):
-        assert module == "Contacts"
-        yield [{"id": "42", "Last_Name": "García"}]
-
-    client.iter_records = pages
-    client.organization = AsyncMock(return_value={"id": "org-a"})
-
-    @asynccontextmanager
-    async def session(*_):
-        yield client
-
-    integration.session = session
+    integration.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value={"Contacts/42": object()}))
+    integration.session = AsyncMock()
     changes, _ = await integration.files_discovery()
-    assert [(row.reference, row.change_kind, row.permissions) for row in changes] == [
-        ("Contacts/42", ChangeKind.ADDED, [PermissionTokens.ADMIN_ONLY]),
-    ]
+    assert [(row.reference, row.change_kind) for row in changes] == [("Contacts/42", ChangeKind.REMOVED)]
+    integration.session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_company_index_content_is_blocked():
+    integration = ZohoCrmIntegration(SourceEnum.zoho_crm_archive, AsyncMock())
+    assert await integration.list_tree() == ([], False)
+    with pytest.raises(AccessDenied, match="indexing is paused"):
+        await integration.get_files_from_path("Contacts/42")
 
 
 @pytest.mark.asyncio
