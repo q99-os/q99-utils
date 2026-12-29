@@ -9,7 +9,7 @@ import asyncio
 import logging
 import subprocess
 import sys
-from unittest.mock import AsyncMock, create_autospec
+from unittest.mock import AsyncMock, NonCallableMagicMock, create_autospec
 
 import pytest
 from mqt.core import qdmi
@@ -52,16 +52,17 @@ SLOW = (
 #
 # They're built with autospec from MQT's own classes, so they only have the
 # methods the real ones have: a misspelled or removed method fails the test.
+# Their type is the mock's own, so a test can set what each call does.
 # MQT's methods are compiled, so the arguments they get aren't checked.
 
 
-def stand_in_mqt_job(job_id: str = "42") -> qdmi.Job:
+def stand_in_mqt_job(job_id: str = "42") -> NonCallableMagicMock:
     mqt_job = create_autospec(qdmi.Job, instance=True)
     mqt_job.id = job_id
     return mqt_job
 
 
-def stand_in_device_that_hands_out(mqt_job: qdmi.Job) -> qdmi.Device:
+def stand_in_device_that_hands_out(mqt_job: NonCallableMagicMock) -> NonCallableMagicMock:
     """Takes every OpenQASM 3 job and hands back ``mqt_job``."""
     device = create_autospec(qdmi.Device, instance=True)
     device.supported_program_formats.return_value = [qdmi.ProgramFormat.QASM3]
@@ -92,7 +93,7 @@ def qpu_with(devices: dict[str, qdmi.Device]) -> QDMIIntegration:
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=StubDriver(devices))
 
 
-async def submit_to_a_stand_in_device(mqt_job: qdmi.Job) -> tuple[QDMIIntegration, JobRef]:
+async def submit_to_a_stand_in_device(mqt_job: NonCallableMagicMock) -> tuple[QDMIIntegration, JobRef]:
     """Submits a job to a stand-in device that hands back ``mqt_job``. Returns the integration and the JobRef."""
     qpu = qpu_with({"stand.in.device": stand_in_device_that_hands_out(mqt_job)})
     job = await qpu.submit("stand.in.device", BELL, shots=10)
