@@ -240,7 +240,7 @@ async def test_share_changes_update_acl_without_sheet_content_change():
     integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
     client = SimpleNamespace(
         get=AsyncMock(return_value={"version": 3}),
-        sheet_page=AsyncMock(return_value=_sheet([7419])),
+        sheet_page=AsyncMock(return_value={**_sheet([7419]), "owner": "owner@example.com"}),
         sheet_permissions=AsyncMock(return_value=[PermissionTokens.email("new@example.com")]),
     )
     integration.client = AsyncMock(return_value=client)
@@ -250,6 +250,7 @@ async def test_share_changes_update_acl_without_sheet_content_change():
     assert [(item.reference, item.change_kind, item.permissions) for item in found] == [
         (ref, ChangeKind.PERMISSIONS_CHANGED, [PermissionTokens.email("new@example.com")])
     ]
+    assert found[0].source_owner == "owner@example.com"
 
 
 async def test_shares_include_direct_workspace_paginated_and_group_members():

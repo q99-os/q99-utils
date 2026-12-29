@@ -302,6 +302,7 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                         if sorted(stored[ref].permissions) != permissions:
                             changed.append(DiscoveredFile(
                                 name=f"Smartsheet {sheet_id}.md", reference=ref,
+                                source_owner=first.get("owner") if isinstance(first.get("owner"), str) else None,
                                 permissions=permissions, change_kind=ChangeKind.PERMISSIONS_CHANGED,
                             ))
                     continue
