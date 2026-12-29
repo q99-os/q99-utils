@@ -145,6 +145,23 @@ async def test_a_bell_circuit_runs_on_the_simulator(qpu):
     assert sum(result.counts.values()) == 1000
 
 
+def flip_only(qubit: int) -> str:
+    """A 2-qubit program that flips one qubit and measures both."""
+    return f'OPENQASM 3.0; include "stdgates.inc"; qubit[2] q; bit[2] c; x q[{qubit}]; c = measure q;'
+
+
+@pytest.mark.parametrize(("flipped_qubit", "only_outcome"), [(0, "01"), (1, "10")])
+async def test_results_use_qiskits_bit_order_where_the_rightmost_bit_is_qubit_0(qpu, flipped_qubit, only_outcome):
+    # Braket and Cirq use the opposite order; their results are turned around
+    # before they reach the host (SCRUM-858).
+    job = await qpu.submit(SIMULATOR, flip_only(flipped_qubit), shots=100)
+    await wait_until(qpu, job, JobStatus.DONE)
+
+    result = await qpu.get_result(job)
+
+    assert result.counts == {only_outcome: 100}
+
+
 async def test_a_malformed_program_is_accepted_and_ends_failed(qpu):
     job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
 
