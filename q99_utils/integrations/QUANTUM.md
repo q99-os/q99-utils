@@ -360,12 +360,12 @@ The quantum work is the epic **SCRUM-818**, split into these tickets:
 | 853 | Failed and cancelled jobs, and cancel |
 | 854 | One bit order everywhere; tests that catch MQT upgrades |
 | 855 | Cost estimates before submitting |
-| 856 | Onboarding a quantum provider in the engine |
+| 856 | Onboard IBM Quantum and Amazon Braket through QDMI (reworks SCRUM-819's checks without Qiskit or boto3) |
 | 857 | IonQ, reached directly |
 | 858–859 | Amazon Braket, and keeping AWS credentials apart |
 | 860 | IBM Quantum |
 | 925 | Upgrade MQT Core to 4.3, which the new IBM and Braket QDMI devices need |
 | 935 | Compile a program for a specific chip before submitting (IBM runs only compiled programs) |
-| 936 | Follow a job by its id with the provider's credentials; IBM and Braket as their own integrations (adapts SCRUM-819) |
+| 936 | Follow a job by its id with the provider's credentials |
 
-The planned order from here: 853, 854, 925, 936, 935, then 860 and 858.
+The planned order from here: 853, 854, 925, 856, 936, 935, then 860 and 858.
