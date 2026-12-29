@@ -7,7 +7,8 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Protocol
 
 from mqt.core import qdmi
@@ -146,16 +147,28 @@ def _why_there_is_no_result(status: qdmi.Job.Status) -> str:
     return "is not done yet"
 
 
+@contextmanager
+def _mqt_errors_reported_as(what_failed: str) -> Iterator[None]:
+    """Turns an error MQT raises inside the block into an ``IntegrationError``.
+
+    The message says what failed and keeps MQT's reason, for example
+    "QDMI device 'x' could not be described: Querying device property: Timeout.".
+    Every call to MQT goes through here, so MQT's errors never reach the host.
+    """
+    try:
+        yield
+    except _MQT_ERRORS as error:
+        raise IntegrationError(f"{what_failed}: {error}") from error
+
+
 async def _call_mqt_translating_errors[Answer](job: JobRef, call: Callable[[], Answer], failure: str) -> Answer:
     """Runs a blocking MQT call about a job in a worker thread.
 
     If MQT raises, the host gets an ``IntegrationError`` instead, for example
     "Job 42 on mqt.ddsim.default could not be checked: Timeout.".
     """
-    try:
+    with _mqt_errors_reported_as(f"{_name(job)} {failure}"):
         return await asyncio.to_thread(call)
-    except _MQT_ERRORS as error:
-        raise IntegrationError(f"{_name(job)} {failure}: {error}") from error
 
 
 class InstalledDevices:
@@ -169,15 +182,16 @@ class InstalledDevices:
 
     def describe(self, device_id: str) -> DeviceInfo:
         device = self._open(device_id)
-        return DeviceInfo(
-            id=device_id,
-            name=device.name(),
-            num_qubits=device.qubits_num(),
-            runnable=_can_run_jobs(device),
-        )
+        with _mqt_errors_reported_as(f"QDMI device {device_id!r} could not be described"):
+            return DeviceInfo(
+                id=device_id,
+                name=device.name(),
+                num_qubits=device.qubits_num(),
+                runnable=_can_run_jobs(device),
+            )
 
     def describe_all(self) -> list[DeviceInfo]:
-        """Opens every installed device, one at a time. One that won't open is left out."""
+        """Opens every installed device, one at a time. One that won't open or can't be described is left out."""
         devices = []
         for device_id in self._driver.registered_device_ids():
             try:
@@ -190,22 +204,20 @@ class InstalledDevices:
     def submit(self, device_id: str, program: str, shots: int) -> qdmi.Job:
         device = self._open(device_id)
         # We check this first, because MQT would refuse with just "Setting programs".
-        if not _can_run_jobs(device):
+        with _mqt_errors_reported_as(f"QDMI device {device_id!r} could not be described"):
+            runnable = _can_run_jobs(device)
+        if not runnable:
             raise IntegrationError(f"QDMI device {device_id!r} only describes a chip: it can't run jobs.")
-        try:
+        with _mqt_errors_reported_as(f"QDMI device {device_id!r} did not accept the job"):
             return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
-        except _MQT_ERRORS as error:
-            raise IntegrationError(f"QDMI device {device_id!r} did not accept the job: {error}") from error
 
     def _open(self, device_id: str) -> QDMIDevice:
         """``ResourceNotFound`` if the device isn't installed, ``IntegrationError`` if it won't open."""
         # We check the installed list first, so we never have to read MQT's error text.
         if device_id not in self._driver.registered_device_ids():
             raise ResourceNotFound(f"No QDMI device {device_id!r}.")
-        try:
+        with _mqt_errors_reported_as(f"QDMI device {device_id!r} could not be opened"):
             return self._driver.open_device(device_id)
-        except _MQT_ERRORS as error:
-            raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {error}") from error
 
 
 def _can_run_jobs(device: QDMIDevice) -> bool:

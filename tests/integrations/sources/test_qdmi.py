@@ -278,6 +278,17 @@ async def test_every_kind_of_refusal_mqt_raises_is_an_integration_error(refusal)
         await qpu.submit("refusing.device", BELL, shots=10)
 
 
+async def test_submitting_to_a_device_that_cannot_say_what_it_runs_is_an_integration_error():
+    # Before sending the job we ask the device which formats it takes, and
+    # that question can time out too. DDSIM always answers.
+    device = stand_in_device_that_hands_out(stand_in_mqt_job())
+    device.supported_program_formats.side_effect = RuntimeError("Querying device property: Timeout.")
+    qpu = qpu_with({"silent.device": device})
+
+    with pytest.raises(IntegrationError, match="QDMI device 'silent.device' could not be described: .*Timeout"):
+        await qpu.submit("silent.device", BELL, shots=10)
+
+
 @pytest.mark.parametrize(
     "ask_about",
     [
