@@ -39,8 +39,6 @@ GROUP_ODATA_TYPE = "#microsoft.graph.group"
 @register(SourceEnum.azure_ad, SourceEnum.microsoft_sso, SourceEnum.microsoft_oauth_app)
 class AzureADIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
-    # Credential validation
-
     async def test_connection(self, data: OnboardingData):
         try:
             access_token = await self.get_access_token(data=data)
@@ -69,8 +67,6 @@ class AzureADIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                 "Verify the app has the required Group.Read.All permission.",
                 source=str(self.source),
             )
-
-    # Groups
 
     async def fetch_all_groups(self, data: Optional[OnboardingData] = None) -> List[Dict]:
         """Every group in the tenant as ``{id, displayName, description, groupTypes,
@@ -124,8 +120,6 @@ class AzureADIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         logger.info("Fetched %d members for group %s", len(emails), group_id)
         return emails
 
-    # Users
-
     async def fetch_all_user_emails(self, data: Optional[OnboardingData] = None) -> List[str]:
         """Every tenant user's email, lowercased. Needs ``User.Read.All``."""
         token = await self.get_access_token(data)
@@ -160,10 +154,7 @@ class AzureADIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
     async def fetch_user_group_names(
         self, email: str, data: Optional[OnboardingData] = None
     ) -> List[str]:
-        """Just the names, for callers that match on name alone."""
         return [g["displayName"] for g in await self.fetch_user_memberships(email, data)]
-
-    # Change notifications
 
     async def create_subscription(
         self,

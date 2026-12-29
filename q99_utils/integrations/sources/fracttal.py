@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Mapping
 
 import httpx
+from fastapi import status
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import CredentialValidationError, IntegrationError
@@ -56,7 +57,8 @@ class FracttalSession:
             auth=httpx.BasicAuth(self._credentials.client_id, self._credentials.client_secret),
             data={"grant_type": "client_credentials"},
         )
-        if response.status_code in (400, 401, 403):
+        if response.status_code in (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED,
+                                    status.HTTP_403_FORBIDDEN):
             raise CredentialValidationError("Fracttal rejected the OAuth client credentials.", source="fracttal")
         response.raise_for_status()
         body = _json(response)
@@ -92,14 +94,14 @@ class FracttalSession:
         response = await self._client.get(
             ASSETS_URL, params=params, headers={"Authorization": f"Bearer {token}"},
         )
-        if response.status_code == 401:
+        if response.status_code == status.HTTP_401_UNAUTHORIZED:
             async with self._token_lock:
                 if self._token == token:
                     await self._issue_token()
             response = await self._client.get(
                 ASSETS_URL, params=params, headers={"Authorization": f"Bearer {self._token}"},
             )
-        if response.status_code in (401, 403):
+        if response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN):
             raise CredentialValidationError("Fracttal denied asset read access. Verify the client and permissions.", source="fracttal")
         response.raise_for_status()
         body = _json(response)

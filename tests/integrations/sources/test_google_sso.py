@@ -23,7 +23,7 @@ from q99_utils.integrations.sources.google_sso import (
 )
 from q99_utils.enums import SourceEnum
 from q99_utils.models import OnboardingData
-from tests.integrations.fakes import FakeUserManagerSDK, HttpRecorder
+from tests.integrations.fakes import FakeUserManagerSDK, replay_http
 
 
 @pytest.fixture
@@ -56,39 +56,31 @@ def test_the_same_probe_serves_the_company_oauth_app():
     )
 
 
-# The two documented outcomes
-
-
 async def test_invalid_grant_means_the_credentials_are_good(
     monkeypatch, integration, credentials
 ):
     # Google reached the grant check, so it already accepted client_id/secret.
-    HttpRecorder(json={"error": "invalid_grant"}, status_code=400).install(monkeypatch)
+    replay_http(monkeypatch, (400, {"error": "invalid_grant"}))
 
     await integration.test_connection(credentials)
 
 
 async def test_invalid_client_is_rejected(monkeypatch, integration, credentials):
-    HttpRecorder(json={"error": "invalid_client"}, status_code=401).install(monkeypatch)
+    replay_http(monkeypatch, (401, {"error": "invalid_client"}))
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(credentials)
 
 
-# The probe request itself
-
-
 async def test_probe_posts_the_client_credentials_to_googles_token_endpoint(
     monkeypatch, integration, credentials
 ):
-    recorder = HttpRecorder(json={"error": "invalid_grant"}, status_code=400).install(
-        monkeypatch
-    )
+    requests = replay_http(monkeypatch, (400, {"error": "invalid_grant"}))
 
     await integration.test_connection(credentials)
 
-    assert recorder.last["url"] == GOOGLE_TOKEN_URL
-    body = recorder.last["data"]
+    assert str(requests[-1].url) == GOOGLE_TOKEN_URL
+    body = httpx.QueryParams(requests[-1].content.decode())
     assert body["grant_type"] == "authorization_code"
     assert body["client_id"] == "123.apps.googleusercontent.com"
     assert body["client_secret"] == "top-secret"
@@ -107,13 +99,11 @@ async def test_credentials_are_loaded_from_user_manager_when_not_supplied(monkey
         source=SourceEnum.google_sso, um_sdk=um_sdk
     )
     integration.credential_id = "cred-1"
-    recorder = HttpRecorder(json={"error": "invalid_grant"}, status_code=400).install(
-        monkeypatch
-    )
+    requests = replay_http(monkeypatch, (400, {"error": "invalid_grant"}))
 
     await integration.test_connection()
 
-    assert recorder.last["data"]["client_id"] == "from-um"
+    assert httpx.QueryParams(requests[-1].content.decode())["client_id"] == "from-um"
 
 
 # Everything unrecognised must fail closed
@@ -122,32 +112,28 @@ async def test_credentials_are_loaded_from_user_manager_when_not_supplied(monkey
 async def test_an_unexpected_success_is_rejected(monkeypatch, integration, credentials):
     # A throwaway code should never mint a token. If it did, we don't understand
     # the response, so we must not report the credentials as valid.
-    HttpRecorder(json={"access_token": "surprise"}, status_code=200).install(monkeypatch)
+    replay_http(monkeypatch, (200, {"access_token": "surprise"}))
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(credentials)
 
 
 async def test_an_unknown_error_code_is_rejected(monkeypatch, integration, credentials):
-    HttpRecorder(json={"error": "unsupported_grant_type"}, status_code=400).install(
-        monkeypatch
-    )
+    replay_http(monkeypatch, (400, {"error": "unsupported_grant_type"}))
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(credentials)
 
 
 async def test_a_non_json_body_is_rejected(monkeypatch, integration, credentials):
-    HttpRecorder(text="<html>502 Bad Gateway</html>", status_code=502).install(
-        monkeypatch
-    )
+    replay_http(monkeypatch, httpx.Response(502, text="<html>502 Bad Gateway</html>"))
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(credentials)
 
 
 async def test_a_network_failure_is_rejected(monkeypatch, integration, credentials):
-    HttpRecorder(exc=httpx.ConnectError("dns down")).install(monkeypatch)
+    replay_http(monkeypatch, httpx.ConnectError("dns down"))
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(credentials)
@@ -162,25 +148,21 @@ async def test_missing_client_secret_is_rejected_without_a_request(
     creds = OnboardingData(
         source=SourceEnum.google_sso, client_id="123.apps.googleusercontent.com"
     )
-    recorder = HttpRecorder(json={"error": "invalid_grant"}, status_code=400).install(
-        monkeypatch
-    )
+    requests = replay_http(monkeypatch, (400, {"error": "invalid_grant"}))
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(creds)
 
-    assert recorder.calls == []
+    assert requests == []
 
 
 async def test_missing_client_id_is_rejected_without_a_request(monkeypatch, integration):
     creds = OnboardingData(
         source=SourceEnum.google_sso, client_secret="top-secret"
     )
-    recorder = HttpRecorder(json={"error": "invalid_grant"}, status_code=400).install(
-        monkeypatch
-    )
+    requests = replay_http(monkeypatch, (400, {"error": "invalid_grant"}))
 
     with pytest.raises(CredentialValidationError):
         await integration.test_connection(creds)
 
-    assert recorder.calls == []
+    assert requests == []

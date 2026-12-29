@@ -2,7 +2,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel
 
-TraceType = Literal["chat", "embedding", "vision", "stt"]
+TraceType = Literal["chat", "embedding", "vision", "stt", "tts"]
 TraceGroupStatus = Literal["running", "completed", "error", "stopped"]
 
 

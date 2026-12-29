@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional
 
 import httpx
+from fastapi import status
 
 from q99_utils.integrations.core.exceptions import (
     AccessDenied,
@@ -45,7 +46,6 @@ async def request_graph_token(
     tenant_id: str,
     client_id: str,
     client_secret: str,
-    timeout: int = DEFAULT_TIMEOUT,
 ) -> Dict[str, Any]:
     """The whole client-credentials token response.
 
@@ -60,11 +60,11 @@ async def request_graph_token(
         "scope": GRAPH_SCOPE,
     }
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
         response = await client.post(
             TOKEN_URL_TEMPLATE.format(tenant_id=tenant_id), data=token_data
         )
-        if response.status_code >= 400 and _is_invalid_client(response):
+        if response.is_error and _is_invalid_client(response):
             raise AppCredentialExpired(APP_REJECTED_MESSAGE)
         response.raise_for_status()
         return response.json()
@@ -75,14 +75,12 @@ async def acquire_graph_token(
     tenant_id: str,
     client_id: str,
     client_secret: str,
-    timeout: int = DEFAULT_TIMEOUT,
 ) -> Optional[str]:
     """Just the access token, for callers that do not cache."""
     payload = await request_graph_token(
         tenant_id=tenant_id,
         client_id=client_id,
         client_secret=client_secret,
-        timeout=timeout,
     )
     return payload.get("access_token")
 
@@ -117,9 +115,9 @@ async def refresh_delegated_token(
         response = await client.post(
             TOKEN_URL_TEMPLATE.format(tenant_id=tenant_id or "common"), data=data
         )
-        if response.status_code >= 400 and _is_invalid_client(response):
+        if response.is_error and _is_invalid_client(response):
             raise AppCredentialExpired(APP_REJECTED_MESSAGE, source=source)
-        if response.status_code >= 400 and _is_invalid_grant(response):
+        if response.is_error and _is_invalid_grant(response):
             raise CredentialExpired(
                 "Microsoft no longer accepts this connection. Reconnect the integration "
                 "to grant access again.",
@@ -147,16 +145,12 @@ def _is_invalid_client(response: httpx.Response) -> bool:
     return _error_code(response) == "invalid_client"
 
 
-# Requests
-
-
 async def graph_request(
     *,
     access_token: str,
     url: str,
     method: str = "GET",
     json: Optional[Dict[str, Any]] = None,
-    timeout: int = DEFAULT_TIMEOUT,
 ) -> Dict[str, Any]:
     """One Graph call, with the failures callers actually branch on.
 
@@ -168,17 +162,18 @@ async def graph_request(
     if json is not None:
         headers["Content-Type"] = "application/json"
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
         response = await client.request(method, url, headers=headers, json=json)
 
-    if response.status_code == 404:
+    if response.status_code == status.HTTP_404_NOT_FOUND:
         raise ResourceNotFound(f"Microsoft Graph has no resource at {url}")
-    if response.status_code >= 400:
-        error = AccessDenied if response.status_code in (401, 403) else IntegrationError
+    if response.is_error:
+        denied = response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
+        error = AccessDenied if denied else IntegrationError
         raise error(
-            f"Microsoft Graph {method} failed with {response.status_code}: {response.text[:300]}"
+            f"Microsoft Graph {method} failed with {response.status_code}: {response.text}"
         )
-    if response.status_code == 204 or not response.content:
+    if response.status_code == status.HTTP_204_NO_CONTENT or not response.content:
         return {}
     return response.json()
 
@@ -187,18 +182,14 @@ async def graph_paginate(
     *,
     access_token: str,
     url: str,
-    timeout: int = DEFAULT_TIMEOUT,
 ) -> AsyncIterator[Dict[str, Any]]:
     """Yield every item across Graph's ``@odata.nextLink`` pages."""
     next_url: Optional[str] = url
     while next_url:
-        page = await graph_request(access_token=access_token, url=next_url, timeout=timeout)
+        page = await graph_request(access_token=access_token, url=next_url)
         for item in page.get("value") or []:
             yield item
         next_url = page.get("@odata.nextLink")
-
-
-# Delegated client
 
 
 class DelegatedTokenExpired(RuntimeError):
@@ -254,11 +245,7 @@ class DelegatedGraphClient:
         params: Optional[Dict[str, Any]] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        try:
-            return await self._get_once(endpoint, params, headers)
-        except DelegatedTokenExpired:
-            await self.refresh()
-            return await self._get_once(endpoint, params, headers)
+        return await self._send("GET", endpoint, headers=headers, params=params or {})
 
     async def post(
         self,
@@ -266,56 +253,40 @@ class DelegatedGraphClient:
         body: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        return await self._send("POST", endpoint, json=body or {}, params=params or {})
+
+    async def _send(self, method: str, endpoint: str, **request: Any) -> Dict[str, Any]:
         try:
-            return await self._post_once(endpoint, body, params)
+            return await self._send_once(method, endpoint, **request)
         except DelegatedTokenExpired:
             await self.refresh()
-            return await self._post_once(endpoint, body, params)
+            return await self._send_once(method, endpoint, **request)
 
-    async def _get_once(
+    async def _send_once(
         self,
+        method: str,
         endpoint: str,
-        params: Optional[Dict[str, Any]],
-        headers: Optional[Dict[str, str]],
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        **request: Any,
     ) -> Dict[str, Any]:
         request_headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",
-        }
-        request_headers.update(headers or {})
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            response = await client.get(
-                f"{GRAPH_BASE_URL}{endpoint}", headers=request_headers, params=params or {}
-            )
-        return self._read(response, "GET", endpoint)
-
-    async def _post_once(
-        self,
-        endpoint: str,
-        body: Optional[Dict[str, Any]],
-        params: Optional[Dict[str, Any]],
-    ) -> Dict[str, Any]:
-        headers = {
-            "Authorization": f"Bearer {self._token}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
+            **(headers or {}),
         }
         async with httpx.AsyncClient(timeout=self._timeout) as client:
-            response = await client.post(
-                f"{GRAPH_BASE_URL}{endpoint}",
-                headers=headers,
-                json=body or {},
-                params=params or {},
+            response = await client.request(
+                method, f"{GRAPH_BASE_URL}{endpoint}", headers=request_headers, **request
             )
-        return self._read(response, "POST", endpoint)
+        return self._read(response, method, endpoint)
 
     def _read(self, response: httpx.Response, method: str, endpoint: str) -> Dict[str, Any]:
-        """The one place that decides what a status code means for this client."""
-        if response.status_code == 401:
+        if response.status_code == status.HTTP_401_UNAUTHORIZED:
             raise DelegatedTokenExpired()
-        if response.status_code == 404:
+        if response.status_code == status.HTTP_404_NOT_FOUND:
             raise ResourceNotFound(f"Microsoft Graph {method} found no resource at {endpoint}")
-        if response.status_code == 202 or not response.content:
+        if response.status_code == status.HTTP_202_ACCEPTED or not response.content:
             return {}
         response.raise_for_status()
         return response.json()
@@ -329,6 +300,7 @@ class DelegatedGraphClient:
             refresh_token=creds.refresh_token,
             scopes=self.refresh_scopes,
             source=creds.source,
+            timeout=self._timeout,
         )
         self._token = payload["access_token"]
         creds.api_key = payload["access_token"]

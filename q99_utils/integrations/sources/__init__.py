@@ -22,7 +22,7 @@ from q99_utils.integrations.sources.outlook_mailbox import OutlookMailboxIntegra
 from q99_utils.integrations.sources.postgres import PostgresIntegration
 from q99_utils.integrations.sources.quickbooks import QuickBooksIntegration
 from q99_utils.integrations.sources.sharepoint import SharepointIntegration
-from q99_utils.integrations.sources.slack import SlackIntegration
+from q99_utils.integrations.sources.slack import SlackIntegration, SlackOAuthAppIntegration
 from q99_utils.integrations.sources.teams import TeamsIntegration
 from q99_utils.integrations.sources.wellprod import WellprodIntegration
 
@@ -60,6 +60,7 @@ __all__ = [
     "QuickBooksIntegration",
     "SharepointIntegration",
     "SlackIntegration",
+    "SlackOAuthAppIntegration",
     "TeamsIntegration",
     "WellprodIntegration",
 ]

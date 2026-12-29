@@ -28,9 +28,6 @@ def _answer(monkeypatch, payload: dict, status_code: int = 401):
     monkeypatch.setattr(httpx.AsyncClient, "post", post)
 
 
-# ── Microsoft, app-only (client_credentials) ─────────────────────────
-
-
 @pytest.mark.asyncio
 async def test_app_only_rejected_client_blames_the_app(monkeypatch):
     _answer(monkeypatch, {"error": "invalid_client", "error_description": "AADSTS7000222"})
@@ -50,9 +47,6 @@ async def test_app_only_other_errors_stay_transient(monkeypatch):
         await request_graph_token(tenant_id="t", client_id="c", client_secret="s")
 
 
-# ── Microsoft, delegated (refresh_token) ─────────────────────────────
-
-
 @pytest.mark.asyncio
 async def test_delegated_rejected_client_blames_the_app(monkeypatch):
     _answer(monkeypatch, {"error": "invalid_client"})
@@ -65,7 +59,6 @@ async def test_delegated_rejected_client_blames_the_app(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_delegated_rejected_grant_still_blames_the_owner(monkeypatch):
-    """The case that already worked has to keep working, and stay a different error."""
     _answer(monkeypatch, {"error": "invalid_grant"})
 
     with pytest.raises(CredentialExpired) as raised:
@@ -75,9 +68,6 @@ async def test_delegated_rejected_grant_still_blames_the_owner(monkeypatch):
 
     assert not isinstance(raised.value, AppCredentialExpired)
     assert "Reconnect" in str(raised.value)
-
-
-# ── Google ───────────────────────────────────────────────────────────
 
 
 def test_google_rejected_client_blames_the_app():
@@ -101,9 +91,6 @@ def test_google_leaves_anything_else_untouched():
     assert raised.value is original
 
 
-# ── Which app each source runs against ───────────────────────────────
-
-
 def test_every_delegated_and_app_only_source_knows_its_app():
     from q99_utils.integrations.core import app_source_for
 
@@ -119,5 +106,5 @@ def test_a_source_that_brings_its_own_credentials_has_no_app():
     from q99_utils.integrations.core import app_source_for
 
     assert app_source_for("azure_ad") is None
-    assert app_source_for("slack") is None
+    assert str(app_source_for("slack")) == "slack_oauth_app"
     assert app_source_for("not_a_source") is None

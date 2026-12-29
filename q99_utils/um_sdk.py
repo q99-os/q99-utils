@@ -1,24 +1,39 @@
+import asyncio
 import copy
 
 from fastapi import HTTPException, status
-from typing import List, Literal, Optional
+from typing import Callable, ClassVar, List, Literal, Optional
 import httpx
 
-from q99_utils.environment import USER_MANAGER_URL
+from q99_utils.environment import SHARED_SSL_CONTEXT, USER_MANAGER_URL
 from q99_utils.models import (
     OnboardingData, UMMessage, UMTrace, UMTraceGroup, UMExport, UMCrontab, UMTaskSchedule,
-    UMReport, UMReportSection,
+    UMReport, UMReportSection, Notify,
 )
 
+# The longest a service waits for its UM service key: a call holds this long before a 503, and pings for the key never space out further.
+SERVICE_KEY_WAIT = 60
+
+
 class UserManagerSDK:
-    def __init__(self, access_token: str | None = None, *, api_key: str | None = None) -> None:
+    _service_key_from: ClassVar[Callable[[], str | None] | None] = None
+    _service_key_ready: ClassVar[asyncio.Event | None] = None
+
+    @staticmethod
+    def use_service_key(read: Callable[[], str | None], ready: asyncio.Event | None = None) -> None:
+        UserManagerSDK._service_key_from = read
+        UserManagerSDK._service_key_ready = ready
+
+    def __init__(self, access_token: str | None = None, *, api_key: str | None = None,
+                 service_key: str | None = None) -> None:
         if access_token and api_key:
             raise ValueError("Pass either access_token or api_key, not both")
         self.access_token = access_token
         self.api_key = api_key
+        self.service_key = service_key
         self.agent: str | None = None
         self.engine_key: str | None = None
-        self._client = httpx.AsyncClient(timeout=30.0)
+        self._client = httpx.AsyncClient(timeout=30.0, verify=SHARED_SSL_CONTEXT)
 
     def as_agent(self, agent: str, engine_key: str | None = None) -> "UserManagerSDK":
         """The same caller's client, writing as Quantos for `agent` (a key like `report.writer`). A person's
@@ -37,9 +52,27 @@ class UserManagerSDK:
         json: dict = None,
         clean_output: bool = False
     ):
-        headers = headers or {}
+        headers = dict(headers or {})
         if self.access_token:
             headers["Authorization"] = self.access_token
+            service_key = self.service_key
+            read = UserManagerSDK._service_key_from
+            if not service_key and read:
+                service_key = read()
+                ready = UserManagerSDK._service_key_ready
+                if not service_key and ready is not None:
+                    try:
+                        await asyncio.wait_for(ready.wait(), SERVICE_KEY_WAIT)
+                    except TimeoutError:
+                        pass
+                    service_key = read()
+                if not service_key:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="The connection isn't ready yet. Try again in a moment.",
+                    )
+            if service_key:
+                headers["X-Service-Key"] = service_key
         elif self.api_key:
             headers["Authorization"] = f"Api-Key {self.api_key}"
         if self.agent:
@@ -59,14 +92,15 @@ class UserManagerSDK:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=f"User Manager unavailable: {exc}"
-            )# UM does not respond
-
-        if response.status_code >= 400:
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=response.json(),
             )
-        if response.status_code == 204 or not response.content:
+
+        if response.is_error:
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = "User Manager answered without a readable error."
+            raise HTTPException(status_code=response.status_code, detail=detail)
+        if response.status_code == status.HTTP_204_NO_CONTENT or not response.content:
             return None
 
         if clean_output:
@@ -156,7 +190,7 @@ class UserManagerSDK:
           ``"files:read"`` — UM adds the service namespace itself.
 
         Both arguments are optional; omitting both reduces to a plain
-        "is this token valid for an active user?" check (the legacy behavior).
+        "is this token valid for an active user?" check.
 
         Raises ``HTTPException(403)`` on policy failure, ``HTTPException(401)``
         on an invalid token. Returns the UM response body on success
@@ -218,7 +252,7 @@ class UserManagerSDK:
         if title is not None:
             payload["title"] = title
         if feature is not None:
-            payload["feature"] = feature # only read by UM when creating a new conversation
+            payload["feature"] = feature  # the section it is written from: a new one starts there, one of another moves
         if space_id is not None:
             payload["space"] = space_id # a new Spaces chat held on this space rather than starting its own
         
@@ -239,6 +273,12 @@ class UserManagerSDK:
         gave the branch first."""
         url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/branch-title/"
         return await self._request(method="POST", url=url, json={"title": title, "if_unnamed": True})
+
+    async def save_form(self, message_id: str, artifact_id: str, was: str, form: dict):
+        """Keep the latest state of a form on the answer that made it, leaving the rest of its metadata; refused (409)
+        unless the form is still in the status it `was` when the change was made."""
+        url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/form/"
+        return await self._request(method="POST", url=url, json={"artifact_id": artifact_id, "was": was, "form": form})
 
     async def patch_message(self, message_id:str, json:dict):
         message_url = f"{USER_MANAGER_URL}/v1/messages/{message_id}/"
@@ -282,10 +322,63 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/memories/{memory_id}/"
         return await self._request(method="DELETE", url=url)
 
-    async def fetch_idp_role(self, email: str):
-        url = f"{USER_MANAGER_URL}/v1/invitation/fetch-idp-role/"
-        return await self._request(method="POST", url=url, json={"email": email})
-    
+    async def list_routines(self):
+        """The caller's routines and the ones shared with them, with what the caller holds of each."""
+        return await self._request(method="GET", url=f"{USER_MANAGER_URL}/v1/routines/")
+
+    async def create_routine(self, routine: dict):
+        """Writes a routine for the caller and approves it, which turns it on."""
+        return await self._request(method="POST", url=f"{USER_MANAGER_URL}/v1/routines/", json=routine)
+
+    async def update_routine(self, routine_id: str, changes: dict):
+        """Changes one of the caller's routines; that is their approval of it as it now reads."""
+        return await self._request(method="PATCH", url=f"{USER_MANAGER_URL}/v1/routines/{routine_id}/", json=changes)
+
+    async def approve_routine(self, routine_id: str, approval: str, notify: Notify = Notify.FAILED):
+        """The caller approves a routine shared with them, or their own again, and it turns on; `approval` is the
+        routine's fingerprint as it was shown to them (UM refuses one changed since), `notify` what of its runs reaches
+        them as a notification."""
+        url = f"{USER_MANAGER_URL}/v1/routines/{routine_id}/approve/"
+        return await self._request(method="POST", url=url, json={"approval": approval, "notify": notify})
+
+    async def check_routine(self, rule: str, timezone: str, routine_id: Optional[str] = None):
+        """Whether UM would take this schedule: `problem`, or None and the next three runs in `coming`. With the id
+        of the caller's routine whose schedule it keeps, counted from where that routine's is."""
+        url = f"{USER_MANAGER_URL}/v1/routines/check/"
+        payload = {"rule": rule, "timezone": timezone}
+        if routine_id:
+            payload["routine_id"] = routine_id
+        return await self._request(method="POST", url=url, json=payload)
+
+    async def switch_routine(self, routine_id: str, on: bool):
+        """Turns one of the caller's routines, or one shared with them, on or off for them."""
+        url = f"{USER_MANAGER_URL}/v1/routines/{routine_id}/switch/"
+        return await self._request(method="POST", url=url, json={"on": on})
+
+    async def delete_routine(self, routine_id: str):
+        """Deletes one of the caller's own routines, for everyone it's shared with too."""
+        return await self._request(method="DELETE", url=f"{USER_MANAGER_URL}/v1/routines/{routine_id}/")
+
+    async def get_routine_run(self, run_id: str):
+        """A running run of the caller's, with what it has to do."""
+        return await self._request(method="GET", url=f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/")
+
+    async def start_routine_run(self, run_id: str, attempt: int, conversation_id: str, trace_group: str):
+        """Keeps where a running run works as soon as it starts: its conversation and its trace group."""
+        url = f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/started/"
+        payload = {"attempt": attempt, "conversation_id": conversation_id, "trace_group": trace_group}
+        return await self._request(method="POST", url=url, json=payload)
+
+    async def beat_routine_run(self, run_id: str, attempt: int):
+        """Tells that a started attempt still works; refused with 409 once it is over or has run its longest."""
+        url = f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/beat/"
+        return await self._request(method="POST", url=url, json={"attempt": attempt})
+
+    async def report_routine_run(self, run_id: str, report: dict):
+        """How a running run of the caller's ended."""
+        url = f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/report/"
+        return await self._request(method="POST", url=url, json=report)
+
     async def ping_credentials(self, service: str | None = None):
         ping_url = f"{USER_MANAGER_URL}/v1/credentials/ping/"
         params = {"service": service} if service else None
@@ -322,8 +415,6 @@ class UserManagerSDK:
             json={"action": action, "severity": severity, "description": description},
         )
 
-    # === Telemetry: Traces ===
-
     async def create_trace(self, trace: UMTrace):
         url = f"{USER_MANAGER_URL}/v1/traces/"
         return await self._request(method="POST", url=url, json=trace.model_dump(exclude_none=True))
@@ -339,8 +430,6 @@ class UserManagerSDK:
     async def get_trace(self, trace_id: str):
         url = f"{USER_MANAGER_URL}/v1/traces/{trace_id}/"
         return await self._request(method="GET", url=url)
-
-    # === Telemetry: Trace Groups ===
 
     async def create_trace_group(self, group: UMTraceGroup):
         url = f"{USER_MANAGER_URL}/v1/traces-groups/"
@@ -359,15 +448,13 @@ class UserManagerSDK:
 
     async def flush_trace_group(self, group: UMTraceGroup, traces: list[UMTrace] | None = None):
         """Upsert a trace group (by id) and bulk-insert its traces in one atomic call.
-        Used by the engine at flow end. Omit/empty `traces` for a group-only upsert."""
+        Omit/empty `traces` for a group-only upsert."""
         url = f"{USER_MANAGER_URL}/v1/traces-groups/flush/"
         payload = {
             "group": group.model_dump(exclude_none=True),
             "traces": [t.model_dump(exclude_none=True) for t in (traces or [])],
         }
         return await self._request(method="POST", url=url, json=payload)
-
-    # === Exports ===
 
     async def create_export(self, export: UMExport):
         url = f"{USER_MANAGER_URL}/v1/exports/"
@@ -391,8 +478,6 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/exports/mine/"
         params = {k: v for k, v in filters.items() if v is not None}
         return await self._request(method="GET", url=url, params=params)
-
-    # === Reports ===
 
     async def create_report(self, report: UMReport):
         """Create a report WITH its full section skeleton (atomic; ≥1 section required).
@@ -475,6 +560,12 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/report-comments/{comment_id}/resolve/"
         return await self._request(method="POST", url=url)
 
+    async def update_report_comment(self, comment_id: str, body: str):
+        """Change a comment's text while it is unresolved. UM allows its author, and Quantos asked by the person
+        it wrote the comment for."""
+        url = f"{USER_MANAGER_URL}/v1/report-comments/{comment_id}/"
+        return await self._request(method="PATCH", url=url, json={"body": body})
+
     async def delete_report_comment(self, comment_id: str):
         """Remove a comment (UM soft-deletes; it drops out of every listing). Only the comment's
         own author can delete it, and only while it is unresolved — resolved history is
@@ -488,8 +579,6 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/report-versions/"
         params = {"report": report_id, **{k: v for k, v in filters.items() if v is not None}}
         return await self._request(method="GET", url=url, params=params)
-
-    # === Task Scheduling ===
 
     async def list_task_schedules(self):
         """List task definitions visible to the caller, with their current schedule
