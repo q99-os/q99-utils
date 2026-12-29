@@ -31,7 +31,7 @@ app_platform = [
 # Quantum computers through QDMI (MQT Core). 4.2.1 is what the Braket, IBM and
 # IQM QDMI devices need; it bundles the free DDSIM simulator used in tests.
 quantum = [
-    "mqt-core==4.2.1",
+    "mqt-core==4.3.0",
 ]
 
 [dependency-groups]
