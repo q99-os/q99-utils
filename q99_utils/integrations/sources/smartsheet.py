@@ -285,7 +285,13 @@ class SmartsheetIntegration(SourceIntegrationInterface):
             try:
                 before = (await client.get(f"sheets/{sheet_id}/version"))["version"]
                 first = await client.sheet_page(sheet_id, 1)
-                permissions = await client.sheet_permissions(sheet_id, first)
+                try:
+                    permissions = await client.sheet_permissions(sheet_id, first)
+                except (IntegrationError, httpx.HTTPError, KeyError, TypeError, ValueError):
+                    # An unreadable ACL must revoke the indexed pages, even if the
+                    # sheet contents are still accessible to the service account.
+                    versions.pop(sheet_id, None)
+                    continue
                 if not permissions:
                     versions.pop(sheet_id, None)
                     continue
@@ -325,9 +331,8 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                 after = (await client.get(f"sheets/{sheet_id}/version"))["version"]
                 if before != after:
                     raise IntegrationError("Smartsheet changed during sync. Try again.")
-            except (SheetUnavailable, IntegrationError, httpx.HTTPError, KeyError, TypeError, ValueError):
-                # A failed ACL lookup cannot justify keeping an old share. Old pages
-                # are omitted from `found` and removed at the end of this scan.
+            except SheetUnavailable:
+                # The sheet is gone or no longer shared with the service account.
                 versions.pop(sheet_id, None)
                 continue
             found.update(sheet_found)

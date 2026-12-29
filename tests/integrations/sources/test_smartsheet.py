@@ -155,6 +155,19 @@ async def test_sheet_access_loss_removes_stale_index():
     assert cursors == {"sheet_versions": {}}
 
 
+async def test_transient_page_failure_does_not_remove_indexed_pages():
+    ref = "sheets/123/pages/1"
+    stored = {ref: SimpleNamespace(content_hash="old", permissions=[PermissionTokens.email("reader@example.com")])}
+    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
+    integration.client = AsyncMock(return_value=SimpleNamespace(
+        get=AsyncMock(return_value={"version": 4}),
+        sheet_page=AsyncMock(side_effect=smartsheet.IntegrationError("Temporary provider failure")),
+    ))
+
+    with pytest.raises(smartsheet.IntegrationError, match="Temporary provider failure"):
+        await integration.files_discovery()
+
+
 async def test_share_lookup_failure_removes_old_readers():
     ref = "sheets/123/pages/1"
     stored = {ref: SimpleNamespace(
