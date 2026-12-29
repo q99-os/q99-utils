@@ -448,8 +448,7 @@ contract test passed as it was.
   devices with their names, qubits and formats.
 - **MQT's own compiler** (`mqt.core.mlir`, for SCRUM-935): `CompilerTarget.from_device`
   and `compile_program` still work. A Bell circuit compiled for IQM Garnet and
-  IBM Heron comes out slightly different (rounding in the last digit of some
-  angles, one redundant rotation removed), but `mlir.verify` says the 4.2.1 and
+  IBM Heron comes out as slightly different text, but `mlir.verify` says the 4.2.1 and
   4.3.0 programs give the same measurement probabilities. `mlir.sample` with
   the same seed gives the same counts on both versions.
 
