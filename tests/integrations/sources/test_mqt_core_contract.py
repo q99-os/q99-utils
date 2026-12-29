@@ -14,7 +14,10 @@ When one fails after an upgrade, read what changed in MQT, fix qdmi.py, and
 update the test and QUANTUM.md together.
 """
 
+import gc
+import threading
 import time
+from collections.abc import Callable
 from contextlib import suppress
 
 import pytest
@@ -27,10 +30,12 @@ SIMULATOR = "mqt.ddsim.default"
 
 ONE_QUBIT = 'OPENQASM 3.0; include "stdgates.inc"; qubit[1] q; bit[1] c; c = measure q;'
 MALFORMED = "this is not OpenQASM"
-# Big enough that DDSIM is still on it when the test asks about it.
+# Entangles 24 qubits, so DDSIM takes about 6 s on it, and a cancel stops it at
+# once. (With only H gates the qubits stay independent and DDSIM is done in a
+# few milliseconds, before a test can cancel it.)
 SLOW = (
     'OPENQASM 3.0; include "stdgates.inc"; qubit[24] q; bit[24] c; '
-    + " ".join(f"h q[{i}];" for i in range(24)) * 30
+    + " ".join(f"h q[{i}]; cx q[{i}], q[{(i + 1) % 24}];" for i in range(24)) * 30
     + " c = measure q;"
 )
 
@@ -73,6 +78,15 @@ def a_done_job(device) -> qdmi.Job:
 def a_failed_job(device) -> qdmi.Job:
     job = submit(device, MALFORMED)
     assert wait_until_it_ends(job) == qdmi.Job.Status.FAILED
+    return job
+
+
+def a_running_job(device, timeout_s: float = 5.0) -> qdmi.Job:
+    job = submit(device, SLOW, shots=1000)
+    deadline = time.monotonic() + timeout_s
+    while (status := job.check()) != qdmi.Job.Status.RUNNING:
+        assert time.monotonic() < deadline, f"job still {status} after {timeout_s} s"
+        time.sleep(0.01)
     return job
 
 
@@ -131,6 +145,59 @@ def test_a_device_takes_an_openqasm_3_program_and_hands_back_a_job_with_an_id(si
 # --- A job: status, counts, cancel ----------------------------------------------
 
 
+def submit_and_keep_only_the_job(driver, program: str = ONE_QUBIT, shots: int = 10) -> qdmi.Job:
+    """Like qdmi.py's submit: opens the device just for this job, and lets it go."""
+    return submit(driver.open_device(SIMULATOR), program, shots)
+
+
+def in_another_thread[Answer](call: Callable[[], Answer]) -> Answer:
+    """Runs ``call`` in a new thread and hands back what it returned or raised."""
+    outcome: list = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, call()))
+        except BaseException as error:  # handed back to the caller below
+            outcome.append((False, error))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    [(answered, answer)] = outcome
+    if not answered:
+        raise answer
+    return answer
+
+
+def test_jobs_submitted_to_the_same_device_get_different_ids(driver):
+    # InMemoryJobRegistry keeps each job under its device and its id. Two jobs
+    # with one id on one device would mean the second hides the first.
+    job_ids = [str(submit_and_keep_only_the_job(driver).id) for _ in range(20)]
+
+    assert len(set(job_ids)) == len(job_ids), f"repeated job ids: {sorted(job_ids)}"
+
+
+def test_a_job_keeps_working_after_its_device_is_let_go(driver):
+    # qdmi.py opens a device for each call and keeps only the job.
+    job = submit_and_keep_only_the_job(driver)
+    gc.collect()
+
+    assert wait_until_it_ends(job) == qdmi.Job.Status.DONE
+    assert sum(job.get_counts().values()) == 10
+
+
+def test_a_job_answers_from_threads_other_than_the_one_that_submitted_it(driver):
+    # qdmi.py runs every MQT call in a worker thread (asyncio.to_thread), so
+    # the thread that checks a job is rarely the one that submitted it.
+    finished = in_another_thread(lambda: submit_and_keep_only_the_job(driver))
+    running = in_another_thread(lambda: a_running_job(driver.open_device(SIMULATOR)))
+
+    in_another_thread(running.cancel)
+    assert in_another_thread(running.check) == qdmi.Job.Status.CANCELED
+    assert in_another_thread(lambda: wait_until_it_ends(finished)) == qdmi.Job.Status.DONE
+    assert sum(in_another_thread(finished.get_counts).values()) == 10
+
+
 def test_a_job_has_exactly_the_seven_states_the_host_knows():
     # qdmi.py turns MQT's status into ours by name. A state added or renamed in
     # MQT would reach the host as a crash, so here an exact match is what we use.
@@ -157,7 +224,7 @@ def test_a_malformed_program_is_accepted_and_the_job_ends_failed(simulator):
 
 def test_asking_a_running_job_for_its_counts_raises(simulator):
     # Not empty counts, which the host could take for a real result.
-    job = submit(simulator, SLOW, shots=1000)
+    job = a_running_job(simulator)
 
     with pytest.raises(_MQT_ERRORS):
         job.get_counts()
@@ -172,7 +239,7 @@ def test_asking_a_job_that_ended_without_finishing_for_its_counts_raises(simulat
 
 
 def test_a_running_job_can_be_cancelled(simulator):
-    job = submit(simulator, SLOW, shots=1000)
+    job = a_running_job(simulator)
 
     job.cancel()
 
