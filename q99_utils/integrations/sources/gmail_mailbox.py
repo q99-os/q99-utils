@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
+from fastapi import status
 
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core import (
@@ -57,10 +58,13 @@ class GmailMailboxIntegration(MailboxIntegration):
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
             response = await client.post(GOOGLE_TOKEN_URL, data=form)
 
-        if response.status_code < 400:
+        if not response.is_error:
             return response.json()["access_token"]
 
-        error = response.json().get("error") if response.content else None
+        try:
+            error = response.json().get("error")
+        except ValueError:
+            error = None
         if error == "invalid_client":
             raise AppCredentialExpired(
                 "Google rejected the company Google application. Its client secret was "
@@ -72,9 +76,7 @@ class GmailMailboxIntegration(MailboxIntegration):
                 "Google no longer accepts the mailbox connection. Reconnect the mailbox.",
                 source=str(self.source),
             )
-        raise IntegrationError(f"Google token refresh failed with {response.status_code}: {response.text[:300]}")
-
-    # Push notifications
+        raise IntegrationError(f"Google token refresh failed with {response.status_code}: {response.text}")
 
     async def watch(self, data: OnboardingData) -> Dict[str, Any]:
         """Start (or renew) push notifications for the inbox. Google ends them after 7 days."""
@@ -95,8 +97,6 @@ class GmailMailboxIntegration(MailboxIntegration):
         token = await self.get_access_token(data)
         profile = await self._request("GET", f"{GMAIL_API_URL}/profile", token)
         return profile["emailAddress"].lower()
-
-    # Reading the inbox
 
     async def list_inbox_messages(self, data: OnboardingData, received_after: datetime) -> List[MailMessage]:
         token = await self.get_access_token(data)
@@ -166,10 +166,10 @@ class GmailMailboxIntegration(MailboxIntegration):
                 method, url, headers={"Authorization": f"Bearer {token}"}, json=json, params=params
             )
 
-        if response.status_code == 404:
+        if response.status_code == status.HTTP_404_NOT_FOUND:
             raise ResourceNotFound(f"Gmail has no resource at {url}")
-        if response.status_code >= 400:
-            raise IntegrationError(f"Gmail {method} {url} failed with {response.status_code}: {response.text[:300]}")
+        if response.is_error:
+            raise IntegrationError(f"Gmail {method} {url} failed with {response.status_code}: {response.text}")
         return response.json() if response.content else {}
 
 

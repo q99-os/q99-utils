@@ -102,9 +102,6 @@ def _integration(
     return integration
 
 
-# ── provider resolution ──────────────────────────────────────────────
-
-
 @pytest.mark.parametrize(
     "source,expected_provider",
     [(SourceEnum.s3, "aws"), (SourceEnum.blob, "azure"), (SourceEnum.gcs, "gcp")],
@@ -134,9 +131,6 @@ def test_reference_splitting(reference, expected):
 def test_prefix_normalisation_strips_slashes_and_space():
     assert BucketIntegration._normalize_prefix("  /docs/reports/  ") == "docs/reports"
     assert BucketIntegration._normalize_prefix("") == ""
-
-
-# ── download ─────────────────────────────────────────────────────────
 
 
 async def test_download_uses_the_provider_from_the_uri_scheme():
@@ -173,7 +167,7 @@ async def test_credentials_travel_when_the_provider_matches():
     assert credentials == {"aws_key": "key", "aws_secret": "secret"}
 
 
-async def test_download_failure_returns_none_instead_of_raising():
+async def test_a_failed_download_is_an_error_not_a_missing_file():
     class ExplodingFactory(FakeStorageFactory):
         def get(self, provider, **credentials):
             service = FakeStorageService()
@@ -181,7 +175,51 @@ async def test_download_failure_returns_none_instead_of_raising():
             return service
 
     integration = _integration(factory=ExplodingFactory())
-    assert await integration.get_files_from_path("s3://b/k.txt") is None
+    with pytest.raises(OSError, match="boom"):
+        await integration.get_files_from_path("s3://b/k.txt")
+
+
+async def test_fetching_a_bucket_file_lets_other_work_go_on():
+    import asyncio, time
+    from types import SimpleNamespace
+
+    ticks = 0
+    ticks_during = []
+
+    def slowly(real):
+        def call(*args, **kwargs):
+            before = ticks
+            time.sleep(0.2)
+            ticks_during.append(ticks - before)
+            return real(*args, **kwargs)
+        return call
+
+    class SlowFactory(FakeStorageFactory):
+        def get(self, provider, **credentials):
+            service = FakeStorageService()
+            body = SimpleNamespace(read=slowly(lambda: b"payload"))
+            service.download_bites_file = slowly(lambda container, key: body)
+            return service
+
+    integration = _integration(factory=SlowFactory())
+    done = False
+
+    async def fetch():
+        nonlocal done
+        data = await integration.get_files_from_path("s3://b/k.txt")
+        done = True
+        return data
+
+    async def other_work():
+        nonlocal ticks
+        while not done:
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    data, _ = await asyncio.gather(fetch(), other_work())
+    assert data.read() == b"payload"
+    assert len(ticks_during) == 2
+    assert min(ticks_during) >= 5
 
 
 async def test_missing_storage_factory_fails_loudly():
@@ -194,9 +232,6 @@ async def test_missing_storage_factory_fails_loudly():
 
     with pytest.raises(RuntimeError, match="storage_factory"):
         await integration.get_files_from_path("s3://b/k.txt")
-
-
-# ── discovery ────────────────────────────────────────────────────────
 
 
 async def test_discovery_maps_provider_objects_to_discovered_files():
@@ -274,9 +309,6 @@ async def test_discovery_works_without_a_file_store():
     assert factory.services[-1].discovery_calls[0]["ingested_paths"] == set()
 
 
-# ── managed bucket ───────────────────────────────────────────────────
-
-
 async def test_managed_bucket_credential_overrides_defaults():
     managed = FakeManagedBucketProvider(
         ManagedBucket(cloud_provider="gcp", bucket_name="platform-bucket", storage_creds={"service_account_json": "{}"})
@@ -324,3 +356,28 @@ async def test_onboarded_bucket_name_comes_from_the_credential_url():
     await integration._load_external_config()
 
     assert integration.bucket_name == "customer-bucket"
+
+
+async def test_a_credential_that_cannot_be_read_is_an_error_and_is_read_again():
+    class BrokenOnce(FakeUserManagerSDK):
+        failed = False
+
+        async def get_credential(self, *args, **kwargs):
+            if not self.failed:
+                self.failed = True
+                raise ConnectionError("User Manager is down")
+            return await super().get_credential(*args, **kwargs)
+
+    integration = _integration(sdk=BrokenOnce(source=SourceEnum.s3, url="customer-bucket"))
+
+    with pytest.raises(ConnectionError):
+        await integration._load_external_config()
+    await integration._load_external_config()
+
+    assert integration.bucket_name == "customer-bucket"
+
+
+async def test_a_tree_cut_short_says_so(monkeypatch):
+    monkeypatch.setattr(FakeStorageService, "list_tree", lambda self, container, prefixes, depth: ([], True))
+
+    assert await _integration().list_tree() == ([], True)

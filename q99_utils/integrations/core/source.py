@@ -131,8 +131,6 @@ class SourceIntegrationInterface:
         file_path: str,
         metadata: Optional[Dict[str, Any]] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
         raise NotImplementedError
 
@@ -173,7 +171,7 @@ class SourceIntegrationInterface:
         (Graph delta links, GDrive page tokens, etc.)."""
         if not self.credential_id:
             return {}
-        credential = await self.um_sdk.get_credential(credential_id=self.credential_id)
+        credential = self.credentials or await self.um_sdk.get_credential(credential_id=self.credential_id)
         return dict(credential.get("sync_cursors") or {})
 
     async def save_sync_state(self, sync_cursors: dict) -> None:

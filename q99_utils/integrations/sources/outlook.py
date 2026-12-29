@@ -34,16 +34,12 @@ TEXT_CONTENT = "Text"
 DEFAULT_TIMEOUT = 30
 
 
-# Message payload
-
-
 def recipient_list(addresses: Optional[Iterable[str]]) -> List[Dict[str, Any]]:
     """Addresses in the shape Graph expects for to/cc/bcc."""
     return [{"emailAddress": {"address": a}} for a in (addresses or []) if a]
 
 
 def file_attachment(*, name: str, content_b64: str, content_type: Optional[str] = None) -> Dict[str, Any]:
-    """One base64 attachment entry."""
     attachment = {
         "@odata.type": FILE_ATTACHMENT_TYPE,
         "name": name,
@@ -84,9 +80,6 @@ def build_message(
     if attachments:
         message["attachments"] = list(attachments)
     return message
-
-
-# Delegated client
 
 
 class GraphMailClient(DelegatedGraphClient):

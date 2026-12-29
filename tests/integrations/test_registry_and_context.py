@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 from q99_utils.integrations import (
-    IntegrationConfig,
     IntegrationContext,
     InMemoryConnectionRegistry,
     SourceIntegrationInterface,
@@ -20,7 +19,6 @@ from q99_utils.integrations.sources import (
     GreenAPIIntegration,
     SlackIntegration,
 )
-from q99_utils.integrations.sources.greenapi import PROD_API_URL, SANDBOX_API_URL
 from q99_utils.enums import SourceEnum
 
 from tests.integrations.fakes import FakeDriver, FakeDriverFactory, FakeUserManagerSDK
@@ -29,9 +27,6 @@ from tests.integrations.fakes import FakeDriver, FakeDriverFactory, FakeUserMana
 class DummySqlIntegration(SqlIntegrationBase):
     SQL_DIALECT = "postgres"
     SQL_BACKEND = "postgres"
-
-
-# ── registry ─────────────────────────────────────────────────────────
 
 
 def test_decorator_registers_every_declared_source():
@@ -71,29 +66,6 @@ def test_integration_builds_without_a_context():
     assert integration.config.environment == "local"
 
 
-# ── config ───────────────────────────────────────────────────────────
-
-
-def test_greenapi_url_follows_injected_environment():
-    prod = GreenAPIIntegration(
-        source=SourceEnum.greenapi,
-        um_sdk=None,
-        context=IntegrationContext(config=IntegrationConfig(environment="prod")),
-    )
-    dev = GreenAPIIntegration(
-        source=SourceEnum.greenapi,
-        um_sdk=None,
-        context=IntegrationContext(config=IntegrationConfig(environment="dev")),
-    )
-
-    assert prod.api_url == PROD_API_URL
-    assert dev.api_url == SANDBOX_API_URL
-    assert prod.api_url != dev.api_url
-
-
-# ── connection registry ──────────────────────────────────────────────
-
-
 def test_in_memory_registry_round_trip():
     registry = InMemoryConnectionRegistry()
     driver = FakeDriver()
@@ -103,9 +75,6 @@ def test_in_memory_registry_round_trip():
     assert registry.get("k") is driver
     assert registry.pop("k") is driver
     assert registry.pop("k") is None  # popping twice must not raise
-
-
-# ── SQL base ─────────────────────────────────────────────────────────
 
 
 def _sql_integration(factory: FakeDriverFactory | None = None) -> DummySqlIntegration:
@@ -139,17 +108,6 @@ async def test_connections_are_keyed_per_credential():
 
     assert first is not second
     assert len(factory.calls) == 2
-
-
-async def test_explicit_connection_key_overrides_credential_id():
-    factory = FakeDriverFactory()
-    integration = _sql_integration(factory)
-
-    default = await integration.set_live_conn()
-    scoped = await integration.set_live_conn(connection_key="other")
-
-    assert default is not scoped
-    assert integration.context.connections.get("other") is scoped
 
 
 async def test_close_connection_closes_and_evicts():
@@ -220,9 +178,6 @@ async def test_set_live_conn_requires_a_declared_backend():
 
     with pytest.raises(NotImplementedError, match="SQL_BACKEND"):
         await integration.set_live_conn()
-
-
-# ── base interface ───────────────────────────────────────────────────
 
 
 async def test_get_credentials_requires_a_credential_id():

@@ -5,15 +5,12 @@ posting to a channel, and the one it lists for chats is the migration grant, whi
 carries its own approval and per-message billing. So every message leaves under the
 name of whoever connected their account, and what they can reach is what Teams
 already lets them reach.
-
-The transport is the shared delegated client. What lives here is the handful of
-endpoints Teams needs and the shape of a ``chatMessage``.
 """
 
 from __future__ import annotations
 
 import re
-from html import unescape
+from html import escape, unescape
 from typing import Any, Dict, List, Optional
 
 from q99_utils.integrations.core import (
@@ -56,9 +53,9 @@ MEMBER_TYPE = "#microsoft.graph.aadUserConversationMember"
 OWNER_ROLE = "owner"
 
 
-def message_body(text: str, *, content_type: str = HTML_CONTENT) -> Dict[str, Any]:
+def message_body(text: str) -> Dict[str, Any]:
     """A Graph ``chatMessage`` body. Teams spells the type lowercase."""
-    return {"body": {"contentType": content_type, "content": text}}
+    return {"body": {"contentType": HTML_CONTENT, "content": escape(text, quote=False).replace("\n", "<br>")}}
 
 
 def _plain(body: Optional[Dict[str, Any]]) -> str:
@@ -139,29 +136,24 @@ class TeamsClient(DelegatedGraphClient):
     timeout_seconds = REQUEST_TIMEOUT
 
     async def joined_teams(self) -> List[Dict[str, str]]:
-        """The teams this person belongs to."""
         payload = await self.get(JOINED_TEAMS, {"$select": "id,displayName"})
         return _named(payload.get("value") or [])
 
     async def channels(self, team_id: str) -> List[Dict[str, str]]:
-        """The channels of one team."""
         payload = await self.get(
             TEAM_CHANNELS.format(team_id=team_id), {"$select": "id,displayName"}
         )
         return _named(payload.get("value") or [])
 
-    async def send_channel_message(
-        self, *, team_id: str, channel_id: str, text: str, content_type: str = HTML_CONTENT
-    ) -> Dict[str, Any]:
+    async def send_channel_message(self, *, team_id: str, channel_id: str, text: str) -> Dict[str, Any]:
         return await self.post(
             CHANNEL_MESSAGES.format(team_id=team_id, channel_id=channel_id),
-            body=message_body(text, content_type=content_type),
+            body=message_body(text),
         )
 
     async def channel_messages(
         self, *, team_id: str, channel_id: str, limit: int = HISTORY_LIMIT
     ) -> List[Dict[str, str]]:
-        """What was said last in a channel."""
         payload = await self.get(
             CHANNEL_MESSAGES.format(team_id=team_id, channel_id=channel_id),
             {"$top": str(limit)},
@@ -297,13 +289,11 @@ class TeamsClient(DelegatedGraphClient):
             raise IntegrationError(f"Microsoft Graph opened no chat with {address}")
         return chat_id
 
-    async def send_direct_message(
-        self, *, address: str, text: str, content_type: str = HTML_CONTENT
-    ) -> Dict[str, Any]:
+    async def send_direct_message(self, *, address: str, text: str) -> Dict[str, Any]:
         chat_id = await self.direct_chat(address)
         return await self.post(
             CHAT_MESSAGES.format(chat_id=chat_id),
-            body=message_body(text, content_type=content_type),
+            body=message_body(text),
         )
 
 

@@ -71,7 +71,6 @@ async def test_it_asks_for_the_app_the_source_actually_runs_against():
 
 @pytest.mark.asyncio
 async def test_without_a_provider_nothing_changes():
-    """A deployment that never wires one keeps working exactly as before."""
     resolved = await _integration().with_company_app(_stored())
 
     assert resolved.client_secret == "stored-secret"
@@ -81,7 +80,7 @@ async def test_without_a_provider_nothing_changes():
 async def test_a_source_with_no_company_app_is_left_alone():
     provider = _Provider(APP)
 
-    resolved = await _integration(provider, source=SourceEnum.slack).with_company_app(_stored())
+    resolved = await _integration(provider, source=SourceEnum.azure_ad).with_company_app(_stored())
 
     assert resolved.client_secret == "stored-secret"
     assert provider.asked == []

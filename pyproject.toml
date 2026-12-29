@@ -24,12 +24,16 @@ google = [
 openwells = [
     "sqlglot==30.0.1",
 ]
+# Apps connected through the deployment's app platform, reached over MCP.
+app_platform = [
+    "fastmcp>=4.1,<5",
+]
 
 [dependency-groups]
 dev = [
     "pip-audit==2.10.0",
     "bandit==1.9.4",
-    "pytest==9.0.2",
+    "pytest==9.0.3",
     "pytest-asyncio==1.3.0",
 ]
 
