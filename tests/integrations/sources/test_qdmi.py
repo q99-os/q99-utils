@@ -67,6 +67,14 @@ def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
 
 
+@pytest.fixture
+async def unfinished_job(qpu):
+    """A job the simulator hasn't finished. Cancelled when the test ends, so it can't keep DDSIM busy."""
+    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
+    yield job
+    await qpu.cancel(job)
+
+
 def qpu_with(devices: dict[str, qdmi.Device]) -> QDMIIntegration:
     """An integration whose installed devices are the ones given, instead of MQT's."""
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=StubDriver(devices))
@@ -153,12 +161,10 @@ async def test_the_result_of_a_failed_job_says_it_failed(qpu):
         await qpu.get_result(job)
 
 
-async def test_a_cancelled_job_ends_cancelled(qpu):
-    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
+async def test_a_cancelled_job_ends_cancelled(qpu, unfinished_job):
+    await qpu.cancel(unfinished_job)
 
-    await qpu.cancel(job)
-
-    assert await qpu.get_status(job) is JobStatus.CANCELED
+    assert await qpu.get_status(unfinished_job) is JobStatus.CANCELED
 
 
 async def test_cancelling_a_finished_job_leaves_it_finished(qpu):
@@ -179,21 +185,16 @@ async def test_cancelling_a_failed_job_leaves_it_failed(qpu):
     assert await qpu.get_status(job) is JobStatus.FAILED
 
 
-async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu):
-    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
-    await qpu.cancel(job)
+async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu, unfinished_job):
+    await qpu.cancel(unfinished_job)
 
-    with pytest.raises(IntegrationError, match=f"{name_of(job)} was cancelled"):
-        await qpu.get_result(job)
+    with pytest.raises(IntegrationError, match=f"{name_of(unfinished_job)} was cancelled"):
+        await qpu.get_result(unfinished_job)
 
 
-async def test_the_result_of_a_job_that_is_not_done_says_so(qpu):
-    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
-
-    with pytest.raises(IntegrationError, match=f"{name_of(job)} is not done yet"):
-        await qpu.get_result(job)
-
-    await qpu.cancel(job)
+async def test_the_result_of_a_job_that_is_not_done_says_so(qpu, unfinished_job):
+    with pytest.raises(IntegrationError, match=f"{name_of(unfinished_job)} is not done yet"):
+        await qpu.get_result(unfinished_job)
 
 
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
@@ -375,15 +376,13 @@ async def test_checking_a_status_logs_nothing(qpu, caplog):
     assert our_log_lines(caplog) == []
 
 
-async def test_cancelling_a_job_is_logged(qpu, caplog):
-    job = await qpu.submit(SIMULATOR, SLOW, shots=10)
-
+async def test_cancelling_a_job_is_logged(qpu, unfinished_job, caplog):
     with caplog.at_level(logging.INFO, logger="q99_utils"):
-        await qpu.cancel(job)
+        await qpu.cancel(unfinished_job)
 
     [line] = our_log_lines(caplog)
     assert line.levelno == logging.INFO
-    assert job.vendor_job_id in line.getMessage()
+    assert unfinished_job.vendor_job_id in line.getMessage()
     assert SIMULATOR in line.getMessage()
 
 

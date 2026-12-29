@@ -78,6 +78,15 @@ def a_running_job(device, timeout_s: float = 5.0) -> qdmi.Job:
     return job
 
 
+@pytest.fixture
+def running_job(simulator):
+    """A job DDSIM is running. Cancelled when the test ends, so it can't keep DDSIM busy."""
+    job = a_running_job(simulator)
+    yield job
+    with suppress(*_MQT_ERRORS):
+        job.cancel()
+
+
 def a_cancelled_job(device) -> qdmi.Job:
     job = submit(device, SLOW, shots=1000)
     job.cancel()
@@ -210,14 +219,10 @@ def test_a_malformed_program_is_accepted_and_the_job_ends_failed(simulator):
     assert wait_until_it_ends(submit(simulator, MALFORMED)) == qdmi.Job.Status.FAILED
 
 
-def test_asking_a_running_job_for_its_counts_raises(simulator):
+def test_asking_a_running_job_for_its_counts_raises(running_job):
     # Not empty counts, which the host could take for a real result.
-    job = a_running_job(simulator)
-
     with pytest.raises(_MQT_ERRORS):
-        job.get_counts()
-
-    job.cancel()
+        running_job.get_counts()
 
 
 @pytest.mark.parametrize("ended_job", [a_failed_job, a_cancelled_job], ids=["failed", "cancelled"])
@@ -226,12 +231,10 @@ def test_asking_a_job_that_ended_without_finishing_for_its_counts_raises(simulat
         ended_job(simulator).get_counts()
 
 
-def test_a_running_job_can_be_cancelled(simulator):
-    job = a_running_job(simulator)
+def test_a_running_job_can_be_cancelled(running_job):
+    running_job.cancel()
 
-    job.cancel()
-
-    assert job.check() == qdmi.Job.Status.CANCELED
+    assert running_job.check() == qdmi.Job.Status.CANCELED
 
 
 @pytest.mark.parametrize("ended_job", [a_done_job, a_failed_job, a_cancelled_job], ids=["done", "failed", "cancelled"])
