@@ -325,7 +325,9 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                 after = (await client.get(f"sheets/{sheet_id}/version"))["version"]
                 if before != after:
                     raise IntegrationError("Smartsheet changed during sync. Try again.")
-            except SheetUnavailable:
+            except (SheetUnavailable, IntegrationError, httpx.HTTPError, KeyError, TypeError, ValueError):
+                # A failed ACL lookup cannot justify keeping an old share. Old pages
+                # are omitted from `found` and removed at the end of this scan.
                 versions.pop(sheet_id, None)
                 continue
             found.update(sheet_found)

@@ -155,6 +155,25 @@ async def test_sheet_access_loss_removes_stale_index():
     assert cursors == {"sheet_versions": {}}
 
 
+async def test_share_lookup_failure_removes_old_readers():
+    ref = "sheets/123/pages/1"
+    stored = {ref: SimpleNamespace(
+        content_hash="old", permissions=[PermissionTokens.email("former@example.com")], status="success"
+    )}
+    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
+    client = SimpleNamespace(
+        get=AsyncMock(return_value={"version": 3}),
+        sheet_page=AsyncMock(return_value=_sheet([7419])),
+        sheet_permissions=AsyncMock(side_effect=smartsheet.IntegrationError("Shares unavailable")),
+    )
+    integration.client = AsyncMock(return_value=client)
+
+    found, cursors = await integration.files_discovery()
+
+    assert [(item.reference, item.change_kind) for item in found] == [(ref, ChangeKind.REMOVED)]
+    assert cursors == {"sheet_versions": {}}
+
+
 async def test_failed_page_is_reingested_when_sheet_version_is_unchanged():
     ref = "sheets/123/pages/1"
     sheet = _sheet([7419])
