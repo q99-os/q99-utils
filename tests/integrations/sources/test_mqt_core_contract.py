@@ -15,9 +15,9 @@ update the test and QUANTUM.md together.
 """
 
 import gc
-import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 
 import pytest
@@ -26,6 +26,8 @@ from mqt.core import qdmi
 from q99_utils.integrations.core.qpu import JobStatus
 from q99_utils.integrations.sources.qdmi import _MQT_ERRORS
 from tests.integrations.sources.quantum_programs import MALFORMED, ONE_QUBIT, SIMULATOR, SLOW
+
+ENDED = {qdmi.Job.Status.DONE, qdmi.Job.Status.FAILED, qdmi.Job.Status.CANCELED}
 
 
 @pytest.fixture
@@ -48,13 +50,17 @@ def submit(device, program: str = ONE_QUBIT, shots: int = 10) -> qdmi.Job:
     return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
 
 
-def wait_until_it_ends(job: qdmi.Job, timeout_s: float = 30.0) -> qdmi.Job.Status:
+def wait_for(job: qdmi.Job, statuses: set[qdmi.Job.Status], timeout_s: float = 30.0) -> qdmi.Job.Status:
+    """Checks the job until its status is one of ``statuses``, and returns that status."""
     deadline = time.monotonic() + timeout_s
-    ended = {qdmi.Job.Status.DONE, qdmi.Job.Status.FAILED, qdmi.Job.Status.CANCELED}
-    while (status := job.check()) not in ended:
+    while (status := job.check()) not in statuses:
         assert time.monotonic() < deadline, f"job still {status} after {timeout_s} s"
         time.sleep(0.01)
     return status
+
+
+def wait_until_it_ends(job: qdmi.Job) -> qdmi.Job.Status:
+    return wait_for(job, ENDED)
 
 
 def a_done_job(device) -> qdmi.Job:
@@ -69,12 +75,16 @@ def a_failed_job(device) -> qdmi.Job:
     return job
 
 
-def a_running_job(device, timeout_s: float = 5.0) -> qdmi.Job:
+def a_running_job(device) -> qdmi.Job:
     job = submit(device, SLOW, shots=1000)
-    deadline = time.monotonic() + timeout_s
-    while (status := job.check()) != qdmi.Job.Status.RUNNING:
-        assert time.monotonic() < deadline, f"job still {status} after {timeout_s} s"
-        time.sleep(0.01)
+    wait_for(job, {qdmi.Job.Status.RUNNING}, timeout_s=5.0)
+    return job
+
+
+def a_cancelled_job(device) -> qdmi.Job:
+    job = submit(device, SLOW, shots=1000)
+    job.cancel()
+    assert job.check() == qdmi.Job.Status.CANCELED
     return job
 
 
@@ -85,13 +95,6 @@ def running_job(simulator):
     yield job
     with suppress(*_MQT_ERRORS):
         job.cancel()
-
-
-def a_cancelled_job(device) -> qdmi.Job:
-    job = submit(device, SLOW, shots=1000)
-    job.cancel()
-    assert job.check() == qdmi.Job.Status.CANCELED
-    return job
 
 
 # --- The driver: listing and opening devices -----------------------------------
@@ -136,63 +139,11 @@ def test_a_device_takes_an_openqasm_3_program_and_hands_back_a_job_with_an_id(si
     job = submit(simulator)
 
     assert isinstance(job, qdmi.Job)
-    assert str(job.id)
+    # The id goes into the host's JobRef, as text.
+    assert isinstance(job.id, str) and job.id
 
 
-# --- A job: status, counts, cancel ----------------------------------------------
-
-
-def submit_and_keep_only_the_job(driver, program: str = ONE_QUBIT, shots: int = 10) -> qdmi.Job:
-    """Like qdmi.py's submit: opens the device just for this job, and lets it go."""
-    return submit(driver.open_device(SIMULATOR), program, shots)
-
-
-def in_another_thread[Answer](call: Callable[[], Answer]) -> Answer:
-    """Runs ``call`` in a new thread and hands back what it returned or raised."""
-    outcome: list = []
-
-    def run() -> None:
-        try:
-            outcome.append((True, call()))
-        except BaseException as error:  # handed back to the caller below
-            outcome.append((False, error))
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    thread.join()
-    [(answered, answer)] = outcome
-    if not answered:
-        raise answer
-    return answer
-
-
-def test_jobs_submitted_to_the_same_device_get_different_ids(driver):
-    # InMemoryJobRegistry keeps each job under its device and its id. Two jobs
-    # with one id on one device would mean the second hides the first.
-    job_ids = [str(submit_and_keep_only_the_job(driver).id) for _ in range(20)]
-
-    assert len(set(job_ids)) == len(job_ids), f"repeated job ids: {sorted(job_ids)}"
-
-
-def test_a_job_keeps_working_after_its_device_is_let_go(driver):
-    # qdmi.py opens a device for each call and keeps only the job.
-    job = submit_and_keep_only_the_job(driver)
-    gc.collect()
-
-    assert wait_until_it_ends(job) == qdmi.Job.Status.DONE
-    assert sum(job.get_counts().values()) == 10
-
-
-def test_a_job_answers_from_threads_other_than_the_one_that_submitted_it(driver):
-    # qdmi.py runs every MQT call in a worker thread (asyncio.to_thread), so
-    # the thread that checks a job is rarely the one that submitted it.
-    finished = in_another_thread(lambda: submit_and_keep_only_the_job(driver))
-    running = in_another_thread(lambda: a_running_job(driver.open_device(SIMULATOR)))
-
-    in_another_thread(running.cancel)
-    assert in_another_thread(running.check) == qdmi.Job.Status.CANCELED
-    assert in_another_thread(lambda: wait_until_it_ends(finished)) == qdmi.Job.Status.DONE
-    assert sum(in_another_thread(finished.get_counts).values()) == 10
+# --- A job's life: its states, its counts, cancelling it ------------------------
 
 
 def test_a_job_has_exactly_the_seven_states_the_host_knows():
@@ -252,6 +203,23 @@ def test_cancelling_a_job_that_has_ended_leaves_it_as_it_ended(simulator, ended_
     assert job.check() == how_it_ended
 
 
+# --- How qdmi.py holds on to jobs ------------------------------------------------
+# qdmi.py opens a device for each call, keeps only MQT's job handle in memory,
+# and makes every call from a worker thread. These tests check that MQT allows
+# all three.
+
+
+def submit_and_keep_only_the_job(driver, program: str = ONE_QUBIT, shots: int = 10) -> qdmi.Job:
+    """Like qdmi.py's submit: opens the device just for this job, and lets it go."""
+    return submit(driver.open_device(SIMULATOR), program, shots)
+
+
+def in_another_thread[Answer](call: Callable[[], Answer]) -> Answer:
+    """Runs ``call`` in a thread of its own, and hands back what it returned or raised."""
+    with ThreadPoolExecutor(max_workers=1) as fresh_thread:
+        return fresh_thread.submit(call).result()
+
+
 def test_ddsim_cannot_find_a_job_by_its_id(simulator):
     # So qdmi.py keeps each job's handle in memory (InMemoryJobRegistry). When
     # this fails, a device can find its jobs again: see SCRUM-936.
@@ -259,6 +227,33 @@ def test_ddsim_cannot_find_a_job_by_its_id(simulator):
 
     with pytest.raises(RuntimeError, match="Not supported"):
         simulator.retrieve_job_by_id(str(job.id))
+
+
+def test_jobs_submitted_to_the_same_device_get_different_ids(driver):
+    # InMemoryJobRegistry keeps each job under its device and its id. Two jobs
+    # with one id on one device would mean the second hides the first.
+    job_ids = [str(submit_and_keep_only_the_job(driver).id) for _ in range(20)]
+
+    assert len(set(job_ids)) == len(job_ids), f"repeated job ids: {sorted(job_ids)}"
+
+
+def test_a_job_keeps_working_after_its_device_is_let_go(driver):
+    job = submit_and_keep_only_the_job(driver)
+    gc.collect()
+
+    assert wait_until_it_ends(job) == qdmi.Job.Status.DONE
+    assert sum(job.get_counts().values()) == 10
+
+
+def test_a_job_answers_from_threads_other_than_the_one_that_submitted_it(driver):
+    # The thread that checks a job is rarely the one that submitted it.
+    finished = in_another_thread(lambda: submit_and_keep_only_the_job(driver))
+    running = in_another_thread(lambda: a_running_job(driver.open_device(SIMULATOR)))
+
+    in_another_thread(running.cancel)
+    assert in_another_thread(running.check) == qdmi.Job.Status.CANCELED
+    assert in_another_thread(lambda: wait_until_it_ends(finished)) == qdmi.Job.Status.DONE
+    assert sum(in_another_thread(finished.get_counts).values()) == 10
 
 
 # --- How MQT refuses ------------------------------------------------------------
