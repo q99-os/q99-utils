@@ -33,10 +33,12 @@ cx q[0], q[1];
 c = measure q;
 """
 
-# Big enough that DDSIM is still on it when the test cancels it.
+# Entangles 24 qubits, so DDSIM takes about 6 s on it, and a cancel stops it at
+# once. (With only H gates the qubits stay independent and DDSIM is done in a
+# few milliseconds, before a test can cancel it.)
 SLOW = (
     'OPENQASM 3.0; include "stdgates.inc"; qubit[24] q; bit[24] c; '
-    + " ".join(f"h q[{i}];" for i in range(24)) * 30
+    + " ".join(f"h q[{i}]; cx q[{i}], q[{(i + 1) % 24}];" for i in range(24)) * 30
     + " c = measure q;"
 )
 
