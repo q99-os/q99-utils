@@ -341,7 +341,9 @@ async def test_attachment_discovery_uses_room_membership_not_message_text():
         }]),
         page([{"personEmail": "alice@example.com"}, {"personEmail": "bob@example.com"}]),
     ]
-    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/f1"]}
+    client._json.return_value = {
+        "files": ["https://webexapis.com/v1/contents/f1"], "personEmail": "Sender@Example.com",
+    }
     client.file_details.return_value = {
         "content_disposition": 'attachment; filename="inspection.pdf"',
         "content_length": "1024", "content_type": "application/pdf",
@@ -350,6 +352,7 @@ async def test_attachment_discovery_uses_room_membership_not_message_text():
     found, cursor = await item.files_discovery()
     assert len(found) == 1
     assert found[0].name == "inspection.pdf"
+    assert found[0].source_owner == "sender@example.com"
     assert found[0].permissions == [
         PermissionTokens.email("alice@example.com"),
         PermissionTokens.email("bob@example.com"),
@@ -590,6 +593,39 @@ async def test_unavailable_attachment_and_transcript_do_not_block_event_checkpoi
     assert "webex_events_from" in cursor
     assert "webex_events_next" not in cursor
     assert cursor["webex_skipped"] == {"unavailable": 2}
+    assert set(cursor["webex_pending_events"]) == {
+        "message:r1:m1", "transcript:meeting1:t1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_unavailable_attachment_is_retried_after_the_event_checkpoint():
+    item = integration()
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "messages", "type": "created",
+        "created": datetime.now(timezone.utc).isoformat(),
+        "data": {"id": "m1", "roomId": "r1", "files": ["https://webexapis.com/v1/contents/f1"]},
+    }])
+    client._json.return_value = {"files": ["https://webexapis.com/v1/contents/f1"]}
+    client.file_details.side_effect = ResourceNotFound("temporarily unavailable")
+    attach_client(item, client)
+
+    first, cursor = await item.files_discovery()
+    assert first == []
+    assert "message:r1:m1" in cursor["webex_pending_events"]
+
+    item.load_sync_cursors.return_value = cursor
+    client._request = AsyncMock(return_value=page([]))
+    client.file_details.side_effect = None
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="report.pdf"',
+        "content_length": "50", "content_type": "application/pdf",
+    }
+    attach_client(item, client)
+    second, cursor = await item.files_discovery()
+    assert [file.name for file in second] == ["report.pdf"]
+    assert "webex_pending_events" not in cursor
 
 
 @pytest.mark.asyncio
@@ -769,6 +805,7 @@ async def test_transcript_is_host_only_and_noise_is_cleaned():
     found, _ = await item.files_discovery()
     assert len(found) == 1
     assert found[0].permissions == ["email:host@example.com"]
+    assert found[0].source_owner == "host@example.com"
     assert found[0].mime_type == "text/plain"
     client.download.assert_awaited_once_with(
         "https://webexapis.com/v1/meetingTranscripts/t1/download?meetingId=meeting1&format=txt",

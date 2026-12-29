@@ -34,6 +34,7 @@ from q99_utils.integrations.sources.webex_content import (
 MAX_EVENT_PAGES = 20
 MAX_ATTACHMENT_RECHECKS = 100
 MAX_TRANSCRIPT_RECHECKS = 100
+MAX_PENDING_EVENTS = 500
 EVENT_STREAMS = (("messages", "deleted"), ("messages", "created"), ("meetingTranscripts", "created"))
 INITIAL_EVENT_LOOKBACK_DAYS = 90
 UNMAPPED = "webex_archive:unmapped"
@@ -229,9 +230,12 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             return []
 
         files = verified_files if verified_files is not None else data.get("files") or []
+        owner = data.get("personEmail")
         if files and verified_files is None:
             try:
-                files = (await client._json(f"/messages/{quote(message_id, safe='')}")).get("files")
+                message = await client._json(f"/messages/{quote(message_id, safe='')}")
+                files = message.get("files")
+                owner = owner or message.get("personEmail")
             except (ResourceNotFound, AccessDenied):
                 skipped["unavailable"] += 1
                 return []
@@ -268,6 +272,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             changes.append(DiscoveredFile(
                 name=name, reference=ref, file_size=size,
                 mime_type=details.get("content_type"),
+                source_owner=owner.strip().lower() if isinstance(owner, str) else None,
                 source_modified_at=_date(event.get("created")),
                 permissions=await acl(room_id),
             ))
@@ -313,6 +318,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         return DiscoveredFile(
             name=f"Webex transcript {meeting_id}.txt", reference=ref,
             mime_type="text/plain", file_size=len(encoded), content_hash=digest,
+            source_owner=host.strip().lower(),
             source_modified_at=_date(event.get("created")), permissions=permissions,
             change_kind=ChangeKind.UPDATED if previous else ChangeKind.ADDED,
         )
@@ -409,7 +415,8 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                             created = datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None
                         if created and (_date(created) or 0) >= int(retention_cutoff.timestamp()):
                             new_files = await self._created_message(
-                                {"data": {"id": message_id, "roomId": room_id}, "created": created},
+                                {"data": {"id": message_id, "roomId": room_id,
+                                          "personEmail": message.get("personEmail")}, "created": created},
                                 client, known, acl, skipped, verified_files=new_urls,
                             )
                             changes.extend(new_files)
@@ -477,6 +484,8 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             and (previous.source_modified_at is None or previous.source_modified_at >= int(retention_cutoff.timestamp()))
         }
         skipped: Counter[str] = Counter(current.get("webex_skipped") or {}) if resuming_window else Counter()
+        pending_events = dict(current.get("webex_pending_events") or {})
+        new_pending: dict[str, dict] = {}
         room_acl: dict[str, list[str]] = {}
         group_rooms: dict[str, bool] = {}
         deleted_message_prefixes: set[str] = set(current.get("webex_deleted_messages") or [])
@@ -490,6 +499,55 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             if room_id not in group_rooms:
                 group_rooms[room_id] = await self._is_group_room(client, room_id, room_type)
             return group_rooms[room_id]
+
+        async def created_event(event: dict) -> None:
+            data = event.get("data") or {}
+            kind = (event.get("resource"), event.get("type"))
+            if kind == ("messages", "created"):
+                room_id = data.get("roomId")
+                if not (room_id and data.get("files") and self._selected(
+                    f"room/{quote(room_id, safe='')}", roots,
+                ) and await group_room(room_id, data.get("roomType"))):
+                    return
+                if _attachment_ref(room_id, data.get("id"), "") in deleted_message_prefixes:
+                    return
+                key = f"message:{room_id}:{data.get('id')}"
+                new_pending.pop(key, None)
+                before = skipped["unavailable"]
+                changes.extend(await self._created_message(event, client, known, acl, skipped))
+                if skipped["unavailable"] > before:
+                    # Keep only identifiers. The retry fetches the current message and file URLs.
+                    new_pending[key] = {
+                        "resource": "messages", "type": "created", "created": event.get("created"),
+                        "retry_since": event.get("retry_since") or now.isoformat(),
+                        "data": {"id": data.get("id"), "roomId": room_id,
+                                 "roomType": data.get("roomType"),
+                                 "personEmail": data.get("personEmail"), "files": ["retry"]},
+                    }
+            elif kind == ("meetingTranscripts", "created"):
+                meeting_id = data.get("meetingId")
+                if not (meeting_id and self._selected(f"meeting/{quote(meeting_id, safe='')}", roots)):
+                    return
+                key = f"transcript:{meeting_id}:{data.get('id')}"
+                new_pending.pop(key, None)
+                before = skipped["unavailable"] + skipped["missing_host"]
+                transcript = await self._created_transcript(event, client, known, skipped)
+                if transcript:
+                    changes.append(transcript)
+                if skipped["unavailable"] + skipped["missing_host"] > before:
+                    new_pending[key] = {
+                        "resource": "meetingTranscripts", "type": "created", "created": event.get("created"),
+                        "retry_since": event.get("retry_since") or now.isoformat(),
+                        "data": {"id": data.get("id"), "meetingId": meeting_id,
+                                 "hostEmail": data.get("hostEmail")},
+                    }
+
+        # Retry events that could not be indexed in an earlier checkpoint.
+        for key, event in pending_events.items():
+            created = _date(event.get("created") or event.get("retry_since"))
+            if created is not None and created < int(retention_cutoff.timestamp()):
+                continue
+            await created_event(event)
 
         pages = 0
         while pages < max_event_pages and stream_index < len(EVENT_STREAMS):
@@ -512,26 +570,20 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 if kind != (resource, event_type):
                     continue
                 if kind == ("messages", "created"):
-                    room_id = data.get("roomId")
-                    if (room_id and self._selected(f"room/{quote(room_id, safe='')}", roots)
-                            and await group_room(room_id, data.get("roomType"))):
-                        changes.extend(await self._created_message(event, client, known, acl, skipped))
+                    await created_event(event)
                 elif kind == ("messages", "deleted"):
                     message_id, room_id = data.get("id"), data.get("roomId")
                     if not (message_id and room_id):
                         continue
                     prefix = _attachment_ref(room_id, message_id, "")
                     deleted_message_prefixes.add(prefix)
+                    new_pending.pop(f"message:{room_id}:{message_id}", None)
                     changes.extend(
                         DiscoveredFile(name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED)
                         for ref in known if ref.startswith(prefix)
                     )
                 elif kind == ("meetingTranscripts", "created"):
-                    meeting_id = data.get("meetingId")
-                    if meeting_id and self._selected(f"meeting/{quote(meeting_id, safe='')}", roots):
-                        transcript = await self._created_transcript(event, client, known, skipped)
-                        if transcript:
-                            changes.append(transcript)
+                    await created_event(event)
             next_url = (response.links.get("next") or {}).get("url")
             if not next_url:
                 stream_index += 1
@@ -632,6 +684,12 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             current.pop("webex_deleted_messages", None)
             current["webex_events_from"] = window_end
         current["webex_skipped"] = dict(skipped)
+        if len(new_pending) > MAX_PENDING_EVENTS:
+            raise IntegrationError("Too many Webex events await a content retry.")
+        if new_pending:
+            current["webex_pending_events"] = new_pending
+        else:
+            current.pop("webex_pending_events", None)
         return changes, current
 
 
