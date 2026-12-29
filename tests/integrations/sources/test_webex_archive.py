@@ -1,4 +1,5 @@
 import hashlib
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
@@ -32,6 +33,12 @@ def integration(known=None):
 
 
 def page(items, next_url=None):
+    # Existing fixtures describe group spaces unless a test names a direct room.
+    items = [
+        {**item, "data": {"roomType": "group", **item["data"]}}
+        if item.get("resource") == "messages" and item.get("type") == "created" and isinstance(item.get("data"), dict)
+        else item for item in items
+    ]
     headers = {"Link": f'<{next_url}>; rel="next"'} if next_url else {}
     return httpx.Response(200, json={"items": items}, headers=headers)
 
@@ -78,7 +85,7 @@ async def test_archive_tree_groups_recent_spaces_and_meetings():
 
     client._request.side_effect = request
     client._json.side_effect = lambda path: (
-        {"title": "Operations"} if path.startswith("/rooms/") else
+        {"title": "Operations", "type": "group"} if path.startswith("/rooms/") else
         {"title": "Weekly review", "start": "2026-12-20T14:00:00Z", "hostEmail": "host@example.com"}
     )
     item.client = AsyncMock(return_value=client)
@@ -92,6 +99,43 @@ async def test_archive_tree_groups_recent_spaces_and_meetings():
     assert [(meeting.path, meeting.name) for meeting in meetings] == [
         ("meeting/meeting-1", "Weekly review · 2026-12-20 · host@example.com"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_direct_messages_are_not_offered_or_indexed_with_all_spaces_selected():
+    item = integration()
+    client = AsyncMock()
+    direct = {
+        "resource": "messages", "type": "created",
+        "data": {"id": "dm-1", "roomId": "direct-1", "roomType": "direct",
+                 "files": ["https://webexapis.com/v1/contents/private"]},
+    }
+    client._request.return_value = page([direct])
+    attach_client(item, client)
+
+    spaces, _ = await item.list_tree("room")
+    found, _ = await item.files_discovery()
+
+    assert spaces == []
+    assert found == []
+    client.file_details.assert_not_awaited()
+    client._json.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_previously_indexed_direct_message_is_removed_on_next_sync():
+    ref = "room/direct-1/message/dm-1/attachment/private"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("alice@example.com")])})
+    client = AsyncMock()
+    client._request.return_value = page([])
+    client._json.return_value = {"type": "direct"}
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [(entry.reference, entry.change_kind) for entry in found] == [(ref, "removed")]
+    client._json.assert_awaited_once_with("/rooms/direct-1")
+    client.file_details.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -356,19 +400,168 @@ async def test_older_creation_event_cannot_restore_a_removed_attachment():
 
 
 @pytest.mark.asyncio
-async def test_text_only_message_edit_keeps_attachment_without_extra_get():
+async def test_text_only_message_edit_keeps_attachment_when_message_still_lists_it():
     ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
     item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
     client = AsyncMock()
     client._request.side_effect = [page([
         {"resource": "messages", "type": "updated", "data": {"id": "m1", "roomId": "r1"}},
     ]), page([])]
+    client._json.side_effect = lambda path: ({"type": "group"} if path.startswith("/rooms/") else {
+        "id": "m1", "files": ["https://webexapis.com/v1/contents/old"],
+    })
     attach_client(item, client)
 
     found, _ = await item.files_discovery()
 
     assert found == []
-    client._json.assert_not_awaited()
+    assert [call.args[0] for call in client._json.await_args_list] == ["/rooms/r1", "/messages/m1"]
+
+
+@pytest.mark.asyncio
+async def test_missing_deletion_event_does_not_leave_an_attachment_indexed():
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
+    client = AsyncMock()
+    client._request.return_value = page([])
+    client._json.side_effect = lambda path: ({"type": "group"} if path.startswith("/rooms/") else {
+        "id": "m1", "files": [],
+    })
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [(file.reference, file.change_kind) for file in found] == [(ref, "removed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [ResourceNotFound("Gone"), AccessDenied("No access")])
+async def test_unavailable_message_retires_its_indexed_attachment(failure):
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
+    client = AsyncMock()
+    client._request.return_value = page([])
+
+    async def message_or_room(path):
+        if path.startswith("/rooms/"):
+            return {"type": "group"}
+        raise failure
+
+    client._json.side_effect = message_or_room
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [(file.reference, file.change_kind) for file in found] == [(ref, "removed")]
+
+
+@pytest.mark.asyncio
+async def test_new_attachment_on_an_existing_message_is_discovered():
+    old_url = "https://webexapis.com/v1/contents/old"
+    new_url = "https://webexapis.com/v1/contents/new"
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    now = datetime.now(timezone.utc)
+    item = integration({ref: IndexedFile(int(now.timestamp()), None, [UNMAPPED])})
+    client = AsyncMock()
+    client._request.return_value = page([])
+    client._json.side_effect = lambda path: ({"type": "group"} if path.startswith("/rooms/") else {
+        "id": "m1", "created": now.isoformat(), "files": [old_url, new_url],
+    })
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="new.txt"',
+        "content_length": "8", "content_type": "text/plain",
+    }
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [(file.name, file.change_kind) for file in found] == [("new.txt", "added")]
+    client.file_details.assert_awaited_once_with(new_url)
+
+
+@pytest.mark.asyncio
+async def test_event_and_recheck_do_not_add_the_same_attachment_twice():
+    old_url = "https://webexapis.com/v1/contents/old"
+    new_url = "https://webexapis.com/v1/contents/new"
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    now = datetime.now(timezone.utc)
+    item = integration({ref: IndexedFile(int(now.timestamp()), None, [UNMAPPED])})
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "messages", "type": "created", "created": now.isoformat(),
+        "data": {"id": "m1", "roomId": "r1", "files": [old_url, new_url]},
+    }])
+    client._json.return_value = {"id": "m1", "created": now.isoformat(), "files": [old_url, new_url]}
+    client.file_details.return_value = {
+        "content_disposition": 'attachment; filename="new.txt"',
+        "content_length": "8", "content_type": "text/plain",
+    }
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [(file.name, file.change_kind) for file in found] == [("new.txt", "added")]
+    client.file_details.assert_awaited_once_with(new_url)
+
+
+@pytest.mark.asyncio
+async def test_temporary_message_failure_does_not_confirm_a_deletion():
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
+    client = AsyncMock()
+    client._request.return_value = page([])
+
+    async def message_or_room(path):
+        if path.startswith("/rooms/"):
+            return {"type": "group"}
+        raise IntegrationError("Temporary Webex failure")
+
+    client._json.side_effect = message_or_room
+    attach_client(item, client)
+
+    with pytest.raises(IntegrationError, match="Temporary Webex failure"):
+        await item.files_discovery()
+
+
+@pytest.mark.asyncio
+async def test_invalid_message_response_cannot_delete_indexed_attachments():
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
+    client = AsyncMock()
+    client._request.return_value = page([])
+    client._json.side_effect = lambda path: ({"type": "group"} if path.startswith("/rooms/") else {
+        "id": "wrong-message", "files": [],
+    })
+    attach_client(item, client)
+
+    with pytest.raises(IntegrationError, match="invalid message"):
+        await item.files_discovery()
+
+
+@pytest.mark.asyncio
+async def test_attachment_rechecks_rotate_in_bounded_batches(monkeypatch):
+    monkeypatch.setattr("q99_utils.integrations.sources.webex_archive.MAX_ATTACHMENT_RECHECKS", 1)
+    urls = [f"https://webexapis.com/v1/contents/{number}" for number in (1, 2)]
+    refs = [f"room/r1/message/m{number}/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2F{number}"
+            for number in (1, 2)]
+    item = integration({ref: IndexedFile(None, None, [UNMAPPED]) for ref in refs})
+    client = AsyncMock()
+    client._request.return_value = page([])
+    client._json.side_effect = lambda path: ({"type": "group"} if path.startswith("/rooms/") else {
+        "id": path.rsplit("/", 1)[-1], "files": [urls[int(path[-1]) - 1]],
+    })
+    attach_client(item, client)
+
+    first, cursor = await item.files_discovery()
+    assert first == []
+    assert cursor["webex_attachment_recheck_after"] == refs[0]
+    assert sum(call.args[0].startswith("/messages/") for call in client._json.await_args_list) == 1
+
+    item.load_sync_cursors.return_value = cursor
+    second, cursor = await item.files_discovery()
+    assert second == []
+    assert "webex_attachment_recheck_after" not in cursor
+    assert sum(call.args[0].startswith("/messages/") for call in client._json.await_args_list) == 2
 
 
 @pytest.mark.asyncio
@@ -498,10 +691,29 @@ async def test_transient_membership_failure_does_not_change_permissions():
     item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("alice@example.com")])})
     client = AsyncMock()
     client._request.side_effect = [page([]), IntegrationError("Webex request failed (429).")]
+    client._json.side_effect = lambda path: ({"type": "group"} if path.startswith("/rooms/") else {
+        "id": "m1", "files": ["https://webexapis.com/v1/contents/f1"],
+    })
     attach_client(item, client)
 
     with pytest.raises(IntegrationError, match="429"):
         await item.files_discovery()
+
+
+@pytest.mark.asyncio
+async def test_denied_membership_lookup_revokes_previous_room_readers():
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Ff1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("former@example.com")])})
+    client = AsyncMock()
+    client._request.side_effect = [page([]), AccessDenied("Memberships denied")]
+    client._json.side_effect = lambda path: ({"type": "group"} if path.startswith("/rooms/") else {
+        "id": "m1", "files": ["https://webexapis.com/v1/contents/f1"],
+    })
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert [(file.change_kind, file.permissions) for file in found] == [("permissions_changed", [UNMAPPED])]
 
 
 @pytest.mark.asyncio
@@ -534,6 +746,9 @@ async def test_membership_removal_updates_permissions_without_waiting_for_its_ev
         page([]),
         page([]),
     ]
+    client._json.side_effect = lambda path: ({"type": "group"} if path.startswith("/rooms/") else {
+        "id": "m1", "files": ["https://webexapis.com/v1/contents/f1"],
+    })
     attach_client(item, client)
     found, _ = await item.files_discovery()
     assert len(found) == 1
@@ -559,6 +774,24 @@ async def test_transcript_is_host_only_and_noise_is_cleaned():
         "https://webexapis.com/v1/meetingTranscripts/t1/download?meetingId=meeting1&format=txt",
         5 * 1024 * 1024,
     )
+
+
+@pytest.mark.asyncio
+async def test_transcript_event_does_not_reset_quantos_readers():
+    text = b"Alice: We approved the inspection plan. Bob: I will send the report tomorrow."
+    ref = "meeting/meeting1/transcript/t1"
+    previous = IndexedFile(None, hashlib.sha256(text).hexdigest(), [
+        "email:host@example.com", "quantos:user:7", "quantos:group_id:246",
+    ])
+    item = integration({ref: previous})
+    client = AsyncMock()
+    client.download.return_value = text
+
+    found = await item._created_transcript({"data": {
+        "id": "t1", "meetingId": "meeting1", "hostEmail": "host@example.com",
+    }}, client, {ref: previous}, Counter())
+
+    assert found is None
 
 
 @pytest.mark.asyncio
