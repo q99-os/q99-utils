@@ -7,7 +7,7 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Protocol
 
@@ -148,7 +148,7 @@ def _why_there_is_no_result(status: qdmi.Job.Status) -> str:
 
 
 @contextmanager
-def _mqt_errors_reported_as(what_failed: str) -> Iterator[None]:
+def _mqt_errors_reported_as(what_failed: str) -> Generator[None]:
     """Turns an error MQT raises inside the block into an ``IntegrationError``.
 
     The message says what failed and keeps MQT's reason, for example
