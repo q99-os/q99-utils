@@ -307,7 +307,7 @@ async def test_untrusted_query_names_and_expired_cdc_window_never_make_requests(
 async def test_full_sync_indexes_selected_categories_and_removes_deselected_ones():
     qb = QuickBooksIntegration(SourceEnum.quickbooks, AsyncMock())
     qb.credential_id = "credential"
-    qb.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Customer"]))
+    qb.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Customer"], realm_id="123"))
     qb.load_sync_cursors = AsyncMock(return_value={})
     qb.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value={"Invoice/9": object()}))
     client = SimpleNamespace()
@@ -328,6 +328,7 @@ async def test_full_sync_indexes_selected_categories_and_removes_deselected_ones
         ("Customer/7", ChangeKind.ADDED), ("Invoice/9", ChangeKind.REMOVED),
     }
     assert state["quickbooks_roots"] == ["Customer"]
+    assert next(row for row in changes if row.reference == "Customer/7").source_owner == "quickbooks:123"
 
 
 @pytest.mark.asyncio

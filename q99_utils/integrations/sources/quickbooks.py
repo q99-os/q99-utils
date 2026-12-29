@@ -513,6 +513,8 @@ class QuickBooksIntegration(SourceIntegrationInterface):
                             continue
                         discovered = self._discovered(entity, row, known)
                         if discovered:
+                            if getattr(credentials, "realm_id", None):
+                                discovered.source_owner = f"quickbooks:{credentials.realm_id}"
                             changes.append(discovered)
                 if entity_full_scan:
                     changes.extend(removals(known_entity - seen))
