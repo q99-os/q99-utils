@@ -257,7 +257,7 @@ async def test_submitting_to_a_device_that_only_describes_a_chip_says_it_cannot_
 @pytest.mark.parametrize(
     "refusal",
     [
-        RuntimeError("Setting programs"),
+        RuntimeError("Creating job: Permission denied."),
         ValueError("Submitting job: Invalid argument."),
         IndexError("Submitting job: Out of range."),
     ],

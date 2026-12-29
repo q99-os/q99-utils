@@ -191,9 +191,10 @@ def test_a_running_job_can_be_cancelled(running_job):
 @pytest.mark.parametrize("ended_job", [a_done_job, a_failed_job, a_cancelled_job], ids=["done", "failed", "cancelled"])
 def test_cancelling_a_job_that_has_ended_leaves_it_as_it_ended(simulator, ended_job):
     # qdmi.py's cancel catches MQT's refusal, then asks how the job ended. On
-    # 4.2.1 a done or failed job refuses with ValueError and a cancelled one
-    # raises nothing: either is fine, as long as the job keeps its ending.
-    # That the refusal is one qdmi.py translates is checked further down.
+    # 4.2.1 and 4.3.0 a done or failed job refuses with ValueError, and a
+    # cancelled one raises nothing: either is fine, as long as the job keeps
+    # its ending. That the refusal is one qdmi.py translates is checked further
+    # down.
     job = ended_job(simulator)
     how_it_ended = job.check()
 

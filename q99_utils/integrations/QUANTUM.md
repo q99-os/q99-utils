@@ -120,9 +120,11 @@ sequenceDiagram
 
 Three choices here are deliberate:
 
-- **Devices are opened one at a time,** with MQT's `builtin_driver`. MQT also has
-  `qdmi.open_device`, but that starts *every* installed device at once, and the
-  Braket device then waits a long time looking for AWS credentials.
+- **Devices are opened one at a time,** with MQT's `builtin_driver`. MQT's other
+  way in, `qdmi.Session` (`qdmi.open_device` before 4.3), sets up the whole
+  driver at once. On 4.2.1 that started *every* installed device, and the
+  Braket device then waited a long time looking for AWS credentials. Not
+  re-checked on 4.3 yet, because no vendor device is installed (SCRUM-858).
 - **Runnable** means "the device accepts OpenQASM 3". That's the only format our
   `submit` sends, so it's the honest answer to "can I run my job here?".
 - **A device that won't open, or opens but fails while being described** (a
@@ -132,7 +134,8 @@ Three choices here are deliberate:
 
 ### The devices today
 
-What `list_devices()` returns with mqt-core 4.2.1 (checked 2026-12-18):
+What `list_devices()` returns with mqt-core 4.3.0 (checked 2026-12-29; the
+same as on 4.2.1):
 
 | Device id | Name | Qubits | Can run jobs? |
 |---|---|---|---|
@@ -407,6 +410,49 @@ in MQT, fix `qdmi.py`, then update the test and this table together.
   The fixtures that hand out such a job (`unfinished_job`, `running_job`)
   cancel it when the test ends, even if it fails, so it can't keep DDSIM busy.
 
+## Upgrading MQT Core
+
+We're on **mqt-core 4.3.0** (SCRUM-925). To upgrade:
+
+1. Wait until the release is 7 days old: `exclude-newer = "7 days"` in
+   `pyproject.toml` keeps newer packages out. Don't bypass it.
+2. Change the pin in the `quantum` extra and run `uv lock`. The vendor device
+   packages (Braket, IBM, IQM) don't declare which mqt-core they need, so
+   upgrade them in the same change.
+3. Run the checks below. The contract tests say what changed, if anything.
+4. Run `Res-Dev/Munich-Quantum-Toolkit/21_contract_test_breaks/run_breaks.py`
+   to make sure the contract tests can still fail on the new version.
+5. Write down every change on the ticket and in the list below.
+
+### What changed from 4.2.1 to 4.3.0
+
+Checked on 2026-12-29. Nothing that `qdmi.py` relies on changed: every
+contract test passed as it was.
+
+- **Submitting to a chip-only device** fails with a different message:
+  "Creating job: Permission denied." instead of "Setting programs". It's still
+  a `RuntimeError`, and our own check stops the job before MQT sees it anyway.
+- **`qdmi.open_device` and `qdmi.device_ids` are gone.** `qdmi.Session` replaces
+  them. We never used them; we use `builtin_driver`, which is unchanged.
+- **Opening a device takes named session settings**:
+  `builtin_driver.open_device(id, token=..., ...)`. IBM and Braket will need
+  them (SCRUM-860, SCRUM-858).
+- **`submit_job` takes new optional keywords**: `seed`, `reservation_id` and
+  `custom_parameters`. Calls that pass the program, format and shots by position
+  work as before.
+- **DDSIM's job ids are longer** (a 19-digit number, as text). DDSIM still can't
+  find a job by its id.
+- **Unchanged:** the seven job states, the other refusal messages ("Element not
+  found", "Bad state", "Invalid argument", "Not supported"), cancelling a
+  cancelled job raising nothing, `shots=0` being accepted, and the bundled
+  devices with their names, qubits and formats.
+- **MQT's own compiler** (`mqt.core.mlir`, for SCRUM-935): `CompilerTarget.from_device`
+  and `compile_program` still work. A Bell circuit compiled for IQM Garnet and
+  IBM Heron comes out slightly different (rounding in the last digit of some
+  angles, one redundant rotation removed), but `mlir.verify` says the 4.2.1 and
+  4.3.0 programs give the same measurement probabilities. `mlir.sample` with
+  the same seed gives the same counts on both versions.
+
 ## Checks
 
 Run these before committing a change to the quantum code (`core/qpu.py`,
@@ -444,4 +490,4 @@ The quantum work is the epic **SCRUM-818**, split into these tickets:
 | 935 | Compile a program for a specific chip before submitting (IBM runs only compiled programs) |
 | 936 | Follow a job by its id with the provider's credentials |
 
-The planned order from here: 925, 856, 936, 935, then 860 and 858.
+The planned order from here: 925 (in review), 856, 936, 935, then 860 and 858.

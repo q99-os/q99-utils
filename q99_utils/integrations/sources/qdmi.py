@@ -63,8 +63,9 @@ class QDMIIntegration(QPUIntegration):
         """``driver`` lists and opens the devices. Tests pass a stub only for cases MQT can't create.
 
         The default, MQT's ``builtin_driver``, opens only the device asked for.
-        MQT also has ``qdmi.open_device``, but that one starts every installed
-        device, and the Braket device then waits a long time looking for AWS
+        MQT's other way in, ``qdmi.Session`` (``qdmi.open_device`` before 4.3),
+        sets up the whole driver at once. On 4.2.1 that started every installed
+        device, and the Braket device then waited a long time looking for AWS
         credentials.
         """
         super().__init__(source=source, um_sdk=um_sdk, context=context)
@@ -211,7 +212,8 @@ class InstalledDevices:
 
     def submit(self, device_id: str, program: str, shots: int) -> qdmi.Job:
         device = self._open(device_id)
-        # We check this first, because MQT would refuse with just "Setting programs".
+        # We check this first, because MQT's refusal doesn't say why
+        # ("Creating job: Permission denied." on 4.3).
         with _mqt_errors_reported_as(f"{_device_name(device_id)} could not be described"):
             runnable = _can_run_jobs(device)
         if not runnable:
