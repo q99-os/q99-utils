@@ -4,8 +4,7 @@ Like test_qdmi.py, these use the real MQT Core and the devices it ships with.
 """
 
 import logging
-from collections.abc import Callable
-from unittest.mock import AsyncMock, create_autospec
+from unittest.mock import AsyncMock, NonCallableMagicMock, create_autospec
 
 import pytest
 from mqt.core import qdmi
@@ -18,33 +17,8 @@ from tests.integrations.sources.quantum_programs import CHIP_ONLY, SIMULATOR
 
 # Installed, but fails when it's opened.
 BROKEN = "q99.broken"
-
-
 # Installed and opens, but fails when asked about itself.
 UNDESCRIBABLE = "q99.undescribable"
-
-
-def fails_when_opened() -> qdmi.Device:
-    raise RuntimeError("Allocating QDMI session: A fatal error.")
-
-
-def opens_but_times_out_when_asked_for(detail: str) -> Callable[[], qdmi.Device]:
-    """A device that opens, then times out when asked for ``detail``, as Mati saw in review.
-
-    No bundled device fails this way, so it's a stand-in built from MQT's own
-    ``Device``: it only has the methods the real one has.
-    """
-
-    def open_it() -> qdmi.Device:
-        device = create_autospec(qdmi.Device, instance=True)
-        device.name.return_value = "Undescribable device"
-        device.qubits_num.return_value = 5
-        device.supported_program_formats.return_value = [qdmi.ProgramFormat.QASM3]
-        getattr(device, detail).side_effect = RuntimeError("Querying device property: Timeout.")
-        return device
-
-    return open_it
-
 
 EVERY_DETAIL_WE_READ = ["name", "qubits_num", "supported_program_formats"]
 
@@ -53,25 +27,42 @@ class RealDriverPlus:
     """MQT's real driver, plus extra installed devices.
 
     A real extra device can only be added before MQT is first used, so this
-    stub adds them. Each one is a function that opens it, so it fails the way
-    MQT's devices do: when opened, not when listed.
+    stub adds them. Each one is a stand-in device, or the error MQT raises when
+    it can't open it: like MQT's own, it fails when opened, not when listed.
     """
 
-    def __init__(self, extra_devices: dict[str, Callable[[], qdmi.Device]]) -> None:
+    def __init__(self, extra_devices: dict[str, qdmi.Device | Exception]) -> None:
         self._extra_devices = extra_devices
 
     def registered_device_ids(self) -> list[str]:
         return [*qdmi.builtin_driver.registered_device_ids(), *self._extra_devices]
 
     def open_device(self, device_id: str) -> qdmi.Device:
-        if device_id in self._extra_devices:
-            return self._extra_devices[device_id]()
-        return qdmi.builtin_driver.open_device(device_id)
+        if device_id not in self._extra_devices:
+            return qdmi.builtin_driver.open_device(device_id)
+        extra_device = self._extra_devices[device_id]
+        if isinstance(extra_device, Exception):
+            raise extra_device
+        return extra_device
 
 
-def qpu_with_a_device_that_times_out_when_asked_for(detail: str) -> QDMIIntegration:
-    driver = RealDriverPlus({UNDESCRIBABLE: opens_but_times_out_when_asked_for(detail)})
-    return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=driver)
+def qpu_with(extra_devices: dict[str, qdmi.Device | Exception]) -> QDMIIntegration:
+    """An integration that reaches MQT's real devices plus the extra ones given."""
+    return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=RealDriverPlus(extra_devices))
+
+
+def a_device_that_times_out_when_asked_for(detail: str) -> NonCallableMagicMock:
+    """A device that opens, then times out when asked for ``detail``, as Mati saw in review.
+
+    No bundled device fails this way, so it's a stand-in built from MQT's own
+    ``Device``: it only has the methods the real one has.
+    """
+    device = create_autospec(qdmi.Device, instance=True)
+    device.name.return_value = "Undescribable device"
+    device.qubits_num.return_value = 5
+    device.supported_program_formats.return_value = [qdmi.ProgramFormat.QASM3]
+    getattr(device, detail).side_effect = RuntimeError("Querying device property: Timeout.")
+    return device
 
 
 def our_log_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
@@ -85,9 +76,7 @@ def qpu():
 
 @pytest.fixture
 def qpu_with_a_broken_device():
-    return QDMIIntegration(
-        source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=RealDriverPlus({BROKEN: fails_when_opened})
-    )
+    return qpu_with({BROKEN: RuntimeError("Allocating QDMI session: A fatal error.")})
 
 
 async def test_describe_one_device(qpu):
@@ -144,7 +133,7 @@ async def test_a_device_that_cannot_be_opened_is_left_out_of_the_list(qpu_with_a
 
 @pytest.mark.parametrize("detail", EVERY_DETAIL_WE_READ)
 async def test_a_device_that_fails_while_being_described_is_left_out_of_the_list(detail, caplog):
-    qpu = qpu_with_a_device_that_times_out_when_asked_for(detail)
+    qpu = qpu_with({UNDESCRIBABLE: a_device_that_times_out_when_asked_for(detail)})
 
     with caplog.at_level(logging.INFO, logger="q99_utils"):
         listed = [device.id for device in await qpu.list_devices()]
@@ -158,7 +147,7 @@ async def test_a_device_that_fails_while_being_described_is_left_out_of_the_list
 
 @pytest.mark.parametrize("detail", EVERY_DETAIL_WE_READ)
 async def test_describing_a_device_that_fails_while_being_described_is_an_integration_error(detail):
-    qpu = qpu_with_a_device_that_times_out_when_asked_for(detail)
+    qpu = qpu_with({UNDESCRIBABLE: a_device_that_times_out_when_asked_for(detail)})
 
     could_not_be_described = f"QDMI device '{UNDESCRIBABLE}' could not be described: .*Timeout"
     with pytest.raises(IntegrationError, match=could_not_be_described) as failure:
