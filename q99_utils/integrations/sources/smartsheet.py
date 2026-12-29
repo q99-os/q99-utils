@@ -326,6 +326,7 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                         sheet_changed.append(DiscoveredFile(
                             name=f"{sheet.get('name') or sheet_id} - page {page_number}.md",
                             reference=ref, permissions=permissions, content_hash=digest,
+                            source_owner=first.get("owner") if isinstance(first.get("owner"), str) else None,
                             file_size=len(body), mime_type="text/markdown", change_kind=kind,
                         ))
                 after = (await client.get(f"sheets/{sheet_id}/version"))["version"]

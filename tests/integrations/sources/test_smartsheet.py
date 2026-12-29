@@ -110,6 +110,7 @@ def _sheet(rows, *, name="Budget"):
 async def test_selected_sheet_is_indexed_in_pages_for_its_smartsheet_readers():
     integration = _indexer(roots=["123"])
     first = _sheet(range(1, 101))
+    first["owner"] = "owner@example.com"
     first["totalRowCount"] = 101
     second = _sheet([101])
     client = SimpleNamespace(
@@ -124,6 +125,7 @@ async def test_selected_sheet_is_indexed_in_pages_for_its_smartsheet_readers():
     assert [item.reference for item in found] == ["sheets/123/pages/1", "sheets/123/pages/2"]
     assert all(item.change_kind == ChangeKind.ADDED for item in found)
     assert all(item.permissions == [PermissionTokens.email("reader@example.com")] for item in found)
+    assert all(item.source_owner == "owner@example.com" for item in found)
     assert cursors == {"sheet_versions": {"123": 3}}
     assert client.sheet_page.await_count == 2
 

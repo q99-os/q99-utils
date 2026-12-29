@@ -23,6 +23,7 @@ class DiscoveredFile(BaseModel):
     file_size: Optional[int] = None
     mime_type: Optional[str] = None
     source_modified_at: Optional[int] = None
+    source_owner: Optional[str] = None
     change_kind: ChangeKind = ChangeKind.ADDED
     previous_reference: Optional[str] = None
 
