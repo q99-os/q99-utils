@@ -19,28 +19,7 @@ from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNot
 from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import get_integration_class
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
-
-SIMULATOR = "mqt.ddsim.default"
-# Describes an IQM chip, but can't run jobs.
-CHIP_ONLY = "mqt.sc.iqm.garnet"
-
-BELL = """OPENQASM 3.0;
-include "stdgates.inc";
-qubit[2] q;
-bit[2] c;
-h q[0];
-cx q[0], q[1];
-c = measure q;
-"""
-
-# Entangles 24 qubits, so DDSIM takes about 6 s on it, and a cancel stops it at
-# once. (With only H gates the qubits stay independent and DDSIM is done in a
-# few milliseconds, before a test can cancel it.)
-SLOW = (
-    'OPENQASM 3.0; include "stdgates.inc"; qubit[24] q; bit[24] c; '
-    + " ".join(f"h q[{i}]; cx q[{i}], q[{(i + 1) % 24}];" for i in range(24)) * 30
-    + " c = measure q;"
-)
+from tests.integrations.sources.quantum_programs import BELL, CHIP_ONLY, MALFORMED, SIMULATOR, SLOW, flip_only
 
 
 # For the cases DDSIM can't create, the tests use stand-ins for MQT's jobs and
@@ -148,11 +127,6 @@ async def test_a_bell_circuit_runs_on_the_simulator(qpu):
     assert sum(result.counts.values()) == 1000
 
 
-def flip_only(qubit: int) -> str:
-    """A 2-qubit program that flips one qubit and measures both."""
-    return f'OPENQASM 3.0; include "stdgates.inc"; qubit[2] q; bit[2] c; x q[{qubit}]; c = measure q;'
-
-
 @pytest.mark.parametrize(("flipped_qubit", "only_outcome"), [(0, "01"), (1, "10")])
 async def test_results_use_qiskits_bit_order_where_the_rightmost_bit_is_qubit_0(qpu, flipped_qubit, only_outcome):
     # Braket and Cirq use the opposite order; their results are turned around
@@ -166,13 +140,13 @@ async def test_results_use_qiskits_bit_order_where_the_rightmost_bit_is_qubit_0(
 
 
 async def test_a_malformed_program_is_accepted_and_ends_failed(qpu):
-    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    job = await qpu.submit(SIMULATOR, MALFORMED, shots=10)
 
     await wait_until(qpu, job, JobStatus.FAILED)
 
 
 async def test_the_result_of_a_failed_job_says_it_failed(qpu):
-    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    job = await qpu.submit(SIMULATOR, MALFORMED, shots=10)
     await wait_until(qpu, job, JobStatus.FAILED)
 
     with pytest.raises(IntegrationError, match=f"{name_of(job)} failed"):
@@ -197,7 +171,7 @@ async def test_cancelling_a_finished_job_leaves_it_finished(qpu):
 
 
 async def test_cancelling_a_failed_job_leaves_it_failed(qpu):
-    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    job = await qpu.submit(SIMULATOR, MALFORMED, shots=10)
     await wait_until(qpu, job, JobStatus.FAILED)
 
     await qpu.cancel(job)
@@ -429,7 +403,7 @@ async def test_cancelling_a_job_that_has_ended_is_logged_with_how_it_ended(qpu, 
 
 async def test_a_failed_job_is_logged_as_a_warning_when_its_status_is_checked(qpu, caplog):
     # A job that fails is a problem someone may need to look into, not routine.
-    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    job = await qpu.submit(SIMULATOR, MALFORMED, shots=10)
     await wait_until(qpu, job, JobStatus.FAILED)
     caplog.clear()
 

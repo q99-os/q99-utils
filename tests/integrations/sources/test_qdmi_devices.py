@@ -13,10 +13,9 @@ from mqt.core import qdmi
 from q99_utils.enums import SourceEnum
 from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNotFound
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
+from tests.integrations.sources.quantum_programs import CHIP_ONLY, SIMULATOR
 
-SIMULATOR = "mqt.ddsim.default"
-# Describes an IQM chip, but can't run jobs.
-CHIP_ONLY = "mqt.sc.iqm.garnet"
+
 # Installed, but fails when it's opened.
 BROKEN = "q99.broken"
 

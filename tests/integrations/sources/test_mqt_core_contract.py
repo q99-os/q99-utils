@@ -25,19 +25,7 @@ from mqt.core import qdmi
 
 from q99_utils.integrations.core.qpu import JobStatus
 from q99_utils.integrations.sources.qdmi import _MQT_ERRORS
-
-SIMULATOR = "mqt.ddsim.default"
-
-ONE_QUBIT = 'OPENQASM 3.0; include "stdgates.inc"; qubit[1] q; bit[1] c; c = measure q;'
-MALFORMED = "this is not OpenQASM"
-# Entangles 24 qubits, so DDSIM takes about 6 s on it, and a cancel stops it at
-# once. (With only H gates the qubits stay independent and DDSIM is done in a
-# few milliseconds, before a test can cancel it.)
-SLOW = (
-    'OPENQASM 3.0; include "stdgates.inc"; qubit[24] q; bit[24] c; '
-    + " ".join(f"h q[{i}]; cx q[{i}], q[{(i + 1) % 24}];" for i in range(24)) * 30
-    + " c = measure q;"
-)
+from tests.integrations.sources.quantum_programs import MALFORMED, ONE_QUBIT, SIMULATOR, SLOW
 
 
 @pytest.fixture
