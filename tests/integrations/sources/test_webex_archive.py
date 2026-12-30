@@ -1082,6 +1082,26 @@ async def test_transcript_access_denied_after_listing_is_suspended(denied_at):
 
 
 @pytest.mark.asyncio
+async def test_existing_transcript_denied_during_event_replay_is_suspended():
+    ref = "meeting/meeting1/transcript/t1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "meetingTranscripts", "type": "created",
+        "data": {"id": "t1", "meetingId": "meeting1", "hostEmail": "host@example.com"},
+    }])
+    client.download.side_effect = AccessDenied("Transcript denied")
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert len(found) == 1
+    assert found[0].reference == ref
+    assert found[0].access_unverified is True
+    assert found[0].change_kind == ChangeKind.PERMISSIONS_CHANGED
+
+
+@pytest.mark.asyncio
 async def test_paginated_window_keeps_next_link_for_later_run():
     item = integration()
     client = AsyncMock()

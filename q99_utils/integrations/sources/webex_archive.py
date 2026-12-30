@@ -60,6 +60,14 @@ def _attachment_ref(room_id: str, message_id: str, url: str) -> str:
     return f"room/{quote(room_id, safe='')}/message/{quote(message_id, safe='')}/attachment/{quote(url, safe='')}"
 
 
+def _unverified_transcript(ref: str) -> DiscoveredFile:
+    return DiscoveredFile(
+        name=ref.rsplit("/", 1)[-1], reference=ref,
+        permissions=[UNMAPPED], access_unverified=True,
+        change_kind=ChangeKind.PERMISSIONS_CHANGED,
+    )
+
+
 @register(SourceEnum.webex_archive)
 class WebexArchiveIntegration(SourceIntegrationInterface):
     async def list_tree(self, path: str = "") -> tuple[list[ResourceNode], bool]:
@@ -285,11 +293,17 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         meeting_id, transcript_id = data.get("meetingId"), data.get("id")
         if not (meeting_id and transcript_id):
             return None
+        ref = f"meeting/{quote(meeting_id, safe='')}/transcript/{quote(transcript_id, safe='')}"
         host = data.get("hostEmail")
         if not isinstance(host, str) or "@" not in host:
             try:
                 meeting = await client._json(f"/admin/meetings/{quote(meeting_id, safe='')}")
-            except (ResourceNotFound, AccessDenied):
+            except AccessDenied:
+                if ref in known:
+                    return _unverified_transcript(ref)
+                skipped["missing_host"] += 1
+                return None
+            except ResourceNotFound:
                 skipped["missing_host"] += 1
                 return None
             host = meeting.get("hostEmail")
@@ -298,7 +312,12 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             return None
         try:
             clean = await self._transcript_text(client, meeting_id, transcript_id)
-        except (ResourceNotFound, AccessDenied):
+        except AccessDenied:
+            if ref in known:
+                return _unverified_transcript(ref)
+            skipped["unavailable"] += 1
+            return None
+        except ResourceNotFound:
             skipped["unavailable"] += 1
             return None
         except WebexContentTooLarge:
@@ -308,7 +327,6 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             skipped["empty_or_too_short"] += 1
             return None
 
-        ref = f"meeting/{quote(meeting_id, safe='')}/transcript/{quote(transcript_id, safe='')}"
         permissions = [PermissionTokens.email(host)]
         encoded = clean.encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()
@@ -592,6 +610,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         if stream_index == len(EVENT_STREAMS):
             removed_refs = {change.reference for change in changes if change.change_kind == ChangeKind.REMOVED}
             updated_refs = {change.reference for change in changes if change.change_kind == ChangeKind.UPDATED}
+            unverified_refs = {change.reference for change in changes if change.access_unverified}
             added_refs = {change.reference for change in changes if change.change_kind == ChangeKind.ADDED}
             changes.extend(await self._recheck_attachments(
                 client, known, current, retention_cutoff, deleted_message_prefixes,
@@ -610,15 +629,8 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             transcript_ids: dict[str, set[str] | None] = {}
             meeting_hosts: dict[str, list[str]] = {}
 
-            def unverified_transcript(ref: str) -> DiscoveredFile:
-                return DiscoveredFile(
-                    name=ref.rsplit("/", 1)[-1], reference=ref,
-                    permissions=[UNMAPPED], access_unverified=True,
-                    change_kind=ChangeKind.PERMISSIONS_CHANGED,
-                )
-
             for ref, previous in known.items():
-                if ref in removed_refs:
+                if ref in removed_refs or ref in unverified_refs:
                     continue
                 if ref in transcript_ref_set:
                     parts = ref.split("/")
@@ -630,7 +642,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                             transcript_ids[meeting_id] = None
                     available = transcript_ids[meeting_id]
                     if available is None:
-                        changes.append(unverified_transcript(ref))
+                        changes.append(_unverified_transcript(ref))
                         continue
                     if transcript_id not in available:
                         changes.append(DiscoveredFile(
@@ -650,7 +662,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                         )
                     permissions = meeting_hosts[meeting_id]
                     if permissions == [UNMAPPED]:
-                        changes.append(unverified_transcript(ref))
+                        changes.append(_unverified_transcript(ref))
                         continue
                     if ref in recheck_refs and ref not in updated_refs:
                         try:
@@ -658,7 +670,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                                 client, ref, meeting_id, transcript_id, previous.content_hash, permissions,
                             )
                         except AccessDenied:
-                            changes.append(unverified_transcript(ref))
+                            changes.append(_unverified_transcript(ref))
                             continue
                         if changed:
                             changes.append(changed)
