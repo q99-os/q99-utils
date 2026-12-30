@@ -6,10 +6,9 @@ import asyncio
 import base64
 import io
 import mimetypes
-import os
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
@@ -60,8 +59,6 @@ class _GraphRateLimiter:
 @register(SourceEnum.sharepoint)
 class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
     _rate_limiter = _GraphRateLimiter(rate=30.0)
-
-    # Permissions
 
     @classmethod
     def _extract_permissions(
@@ -114,39 +111,36 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         return sorted(tokens)
 
+    @staticmethod
+    def _may_pass(error: Exception) -> bool:
+        if isinstance(error, httpx.HTTPStatusError):
+            code = error.response.status_code
+            return code == status.HTTP_429_TOO_MANY_REQUESTS or code >= status.HTTP_500_INTERNAL_SERVER_ERROR
+        return isinstance(error, httpx.TransportError)
+
     async def _resolve_group_names(
-        self, client: httpx.AsyncClient, headers: dict, group_id: str
-    ) -> List[str]:
+        self, graph_get: Callable[[str], Awaitable[dict]], group_id: str
+    ) -> List[str] | None:
         """Resolve an Entra group id to its federatable names (displayName,
         mailNickname) — the keys UM matches against. Returns ``[]`` for
-        site-local groups or on error.
+        site-local groups or when Graph refuses the read, None when the same
+        read may work later.
         """
         url = f"{GRAPH_BASE_URL}/groups/{group_id}?$select=displayName,mailNickname"
         try:
-            resp = await client.get(url, headers=headers)
-            resp.raise_for_status()
-        except Exception:
+            data = await graph_get(url)
+        except httpx.HTTPError as error:
             logger.warning(
                 f"[SharepointIntegration] group name resolution failed for id={group_id}",
                 exc_info=True,
             )
-            return []
-        data = resp.json()
+            return None if self._may_pass(error) else []
         names: List[str] = []
         for key in ("displayName", "mailNickname"):
             val = (data.get(key) or "").strip()
             if val and val not in names:
                 names.append(val)
         return names
-
-    @staticmethod
-    def _root_like_pattern(root: str) -> str:
-        """LIKE pattern matching everything stored under *root*.
-
-        References are built as ``<root>/<driveItem id>`` with no leading
-        slash, so the pattern must not have one either.
-        """
-        return f"{root}/%" if root else "%"
 
     @staticmethod
     def _is_path_in_scope(path: str, root_selectors: List[str] | str | None) -> bool:
@@ -166,16 +160,13 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
     async def _fetch_item_permissions(
         self,
-        client: httpx.AsyncClient,
-        headers: dict,
+        graph_get: Callable[[str], Awaitable[dict]],
         site_id: str,
         item_id: str,
-        group_name_cache: Dict[str, List[str]],
+        group_name_cache: Dict[str, List[str] | None],
     ) -> List[str]:
         url = f"{GRAPH_BASE_URL}/sites/{site_id}/drive/items/{item_id}/permissions"
-        resp = await client.get(url, headers=headers)
-        resp.raise_for_status()
-        payload = resp.json().get("value") or []
+        payload = (await graph_get(url)).get("value") or []
 
         for perm in payload:
             identities = []
@@ -186,11 +177,9 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
             for identity in identities:
                 gid = (identity.get("group") or {}).get("id")
                 if gid and gid not in group_name_cache:
-                    group_name_cache[gid] = await self._resolve_group_names(client, headers, gid)
+                    group_name_cache[gid] = await self._resolve_group_names(graph_get, gid)
 
         return self._extract_permissions(payload, group_name_cache)
-
-    # File discovery
 
     async def files_discovery(self) -> Tuple[List[DiscoveredFile], dict]:
         store = self.context.file_store
@@ -227,11 +216,11 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         async with httpx.AsyncClient(timeout=120) as client:
 
-            async def _graph_get(url: str, params: dict | None = None) -> dict:
+            async def _graph_get(url: str) -> dict:
                 """Rate-limited GET with 429 exponential backoff."""
                 await self._rate_limiter.acquire()
                 for attempt in range(5):
-                    response = await client.get(url, headers=headers, params=params)
+                    response = await client.get(url, headers=headers)
                     if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
                         retry_after = int(response.headers.get("Retry-After", 2 ** attempt))
                         logger.warning(f"[SharepointIntegration] 429 rate-limited, retrying in {retry_after}s")
@@ -278,11 +267,9 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                 else:
                     raise
 
-            if new_delta_link and self.credential_id:
-                cursors_local[delta_key] = new_delta_link
-
             refs_by_item_id = references_by_file_id(ingested_refs)
-            group_name_cache: Dict[str, List[str]] = {}
+            group_name_cache: Dict[str, List[str] | None] = {}
+            unread = False
             for item in all_items:
                 item_id = item.get("id")
 
@@ -317,24 +304,18 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                 source_modified_at = None
                 last_modified_str = item.get("lastModifiedDateTime")
                 if last_modified_str:
-                    source_modified_at = int(
-                        datetime.fromisoformat(
-                            last_modified_str.replace("Z", "+00:00")
-                        ).timestamp()
-                    )
+                    source_modified_at = int(datetime.fromisoformat(last_modified_str).timestamp())
 
                 try:
                     permissions = await self._fetch_item_permissions(
-                        client=client,
-                        headers=headers,
+                        graph_get=_graph_get,
                         site_id=credentials.site_id,
                         item_id=item["id"],
                         group_name_cache=group_name_cache,
                     )
-                except Exception:
-                    logger.warning(
-                        f"[SharepointIntegration] Failed ACL fetch for reference='{reference}' — skipping; will retry on next discovery", exc_info=True
-                    )
+                except Exception as error:
+                    unread = unread or self._may_pass(error)
+                    logger.warning(f"[SharepointIntegration] Failed ACL fetch for reference='{reference}', skipping", exc_info=True)
                     continue
 
                 found = identify_change(
@@ -368,59 +349,43 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
                 )
                 d_files.append(d_file)
 
-        return d_files, cursors_local
+            if unread or None in group_name_cache.values():
+                logger.warning(f"[SharepointIntegration] some files or groups could not be read now: the next discovery lists the same changes again")
+            elif new_delta_link and self.credential_id:
+                cursors_local[delta_key] = new_delta_link
 
-    # File download
+        return d_files, cursors_local
 
     async def get_files_from_path(
         self,
         file_path: str,
         metadata: Optional[Dict[str, Any]] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
-        config = config or {}
         access_token = await self.get_access_token()
         headers = {"Authorization": f"Bearer {access_token}"}
         site_id = self.credentials["site_id"]
         item_id = file_path.rsplit("/", 1)[-1]
         url = f"{GRAPH_BASE_URL}/sites/{site_id}/drive/items/{item_id}/content"
-        try:
-            async with httpx.AsyncClient(timeout=120) as client:
-                response = await client.get(url, headers=headers, follow_redirects=True)
-                response.raise_for_status()
-        except Exception:
-            logger.warning(f"Failed to fetch remote file at {url}", exc_info=True)
+        async with httpx.AsyncClient(timeout=120) as client:
+            response = await client.get(url, headers=headers, follow_redirects=True)
+        if response.status_code == httpx.codes.NOT_FOUND:
+            logger.warning(f"Remote file not found at {url}")
             return None
+        response.raise_for_status()
 
-        content_disposition = response.headers.get("Content-Disposition", "")
-        content = response.content
-
-        if content_disposition and "filename=" in content_disposition:
-            filename = content_disposition.split("filename=")[-1].strip('"')
-        else:
-            filename = file_path.split("/")[-1]
-        _, file_extension = os.path.splitext(filename)
-        file_extension = file_extension.lstrip(".")
-
-        if "file_format" in config and file_extension not in config["file_format"]:
-            return None
-
-        return io.BytesIO(content)
+        return io.BytesIO(response.content)
 
     @staticmethod
-    def _host(credentials: OnboardingData, fallback: Dict) -> Optional[str]:
+    def _host(credentials: OnboardingData) -> Optional[str]:
         """The tenant's SharePoint hostname, for turning a server-relative path into a URL.
 
         `site_id` is "hostname,site-guid,web-guid", so it carries the host even when tenant_name
         is unset — which it is for a credential onboarded before that field existed.
         """
-        tenant = getattr(credentials, "tenant_name", None) or fallback.get("tenant_name")
-        if tenant:
-            return f"{tenant}.sharepoint.com"
-        site_id = getattr(credentials, "site_id", None) or fallback.get("site_id") or ""
-        head = site_id.split(",")[0]
+        if credentials.tenant_name:
+            return f"{credentials.tenant_name}.sharepoint.com"
+        head = (credentials.site_id or "").split(",")[0]
         return head if "." in head else None
 
     @staticmethod
@@ -444,7 +409,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
     # would otherwise spend a UM credential fetch, a company-app lookup and a token POST per read.
     PATH_SESSION_TTL_S = 300
 
-    async def _path_session(self) -> Tuple[Any, str]:
+    async def _path_session(self) -> Tuple[OnboardingData, str]:
         session = getattr(self, "_session", None)
         if session and session[2] > time.monotonic():
             return session[0], session[1]
@@ -453,11 +418,11 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         self._session = (credentials, access_token, time.monotonic() + self.PATH_SESSION_TTL_S)
         return credentials, access_token
 
-    def _item_url(self, path: str, credentials) -> Optional[str]:
+    def _item_url(self, path: str, credentials: OnboardingData) -> Optional[str]:
         """The driveItem URL for a path, without `/content`."""
         target = path
         if path.startswith("/sites/"):
-            host = self._host(credentials, self.credentials or {})
+            host = self._host(credentials)
             if not host:
                 logger.warning(
                     f"[SharepointIntegration] cannot resolve {path!r}: the credential carries "
@@ -468,8 +433,7 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         if target.startswith("https://"):
             return f"{GRAPH_BASE_URL}/shares/{self._share_token(target)}/driveItem"
-        site_id = getattr(credentials, "site_id", None) or self.credentials["site_id"]
-        return f"{GRAPH_BASE_URL}/sites/{site_id}/drive/root:/{path.strip('/')}:"
+        return f"{GRAPH_BASE_URL}/sites/{credentials.site_id}/drive/root:/{path.strip('/')}:"
 
     async def _get_by_path(self, path: str, suffix: str) -> Optional[httpx.Response]:
         """GET `{item url}{suffix}`, retrying once with a new token on a 401. None on failure."""
@@ -532,8 +496,6 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
         response = await self._get_by_path(path, "/content")
         return io.BytesIO(response.content) if response is not None else None
 
-    # Site metadata
-
     async def get_site_id(self, data: OnboardingData):
         url = f"{GRAPH_BASE_URL}/sites/{data.tenant_name}.sharepoint.com:/sites/{data.site_name}"
         access_token = await self.get_access_token(data=data)
@@ -577,12 +539,8 @@ class SharepointIntegration(MicrosoftGraphAuth, SourceIntegrationInterface):
 
         async with httpx.AsyncClient(timeout=60.0) as client:
             while next_url:
-                try:
-                    resp = await client.get(next_url, headers=headers)
-                    resp.raise_for_status()
-                except Exception:
-                    logger.warning(f"[SharepointIntegration] list_tree error at {path}", exc_info=True)
-                    break
+                resp = await client.get(next_url, headers=headers)
+                resp.raise_for_status()
                 data = resp.json()
 
                 for item in data.get("value", []):

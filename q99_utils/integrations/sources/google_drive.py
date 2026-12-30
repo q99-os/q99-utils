@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import io
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from fastapi import status
 from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -69,8 +70,6 @@ class ChangesTokenExpired(Exception):
 @register(SourceEnum.googledrive)
 class GoogleDriveIntegration(SourceIntegrationInterface):
 
-    # Permissions
-
     @classmethod
     def _extract_permissions(cls, item: Dict[str, Any]) -> List[str]:
         perms = item.get("permissions") or []
@@ -93,8 +92,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
         return sorted(tokens)
 
-    # Auth and client
-
     async def get_access_token(self, data: OnboardingData):
         data = await self.with_company_app(data)
         return Credentials(
@@ -107,38 +104,21 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
     async def get_service(self, service_name: str, credentials: OnboardingData, version: str = "v3"):
         access = await self.get_access_token(credentials)
-        try:
-            return build(service_name, version, credentials=access)
-        except Exception:
-            logger.exception("Unable to connect to Google Drive Integration.")
-            return None
-
-    # File download
+        return build(service_name, version, credentials=access)
 
     async def get_files_from_path(
         self,
         file_path: str,
         metadata: Dict[str, Any] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
         """The second door in: a grant can die between the discovery and the download."""
         try:
-            return await self._get_files_from_path(
-                file_path, metadata, config, *args, **kwargs
-            )
+            return await self._get_files_from_path(file_path, metadata)
         except RefreshError as exc:
             translate_refresh_error(exc, source=self.source)
 
-    async def _get_files_from_path(
-        self,
-        file_path: str,
-        metadata: Dict[str, Any] = None,
-        config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
-    ):
+    async def _get_files_from_path(self, file_path: str, metadata: Optional[Dict[str, Any]]):
         credentials: OnboardingData = await self.get_credentials()
         service = await self.get_service(service_name="drive", credentials=credentials)
 
@@ -169,8 +149,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
             return file_buffer
 
         return await asyncio.to_thread(_sync_download)
-
-    # File discovery
 
     async def files_discovery(self) -> Tuple[List[DiscoveredFile], dict]:
         """Guarded, so a revoked Drive is not read as a source that ran out of files."""
@@ -220,8 +198,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                     ingested_refs=ingested_refs,
                     ingested_hashes=ingested_hashes,
                     max_file_size_mb=max_file_size_mb,
-                    latest_created_at=0,
-                    credentials=credentials,
                 )
 
         token_expired = False
@@ -248,12 +224,11 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                 logger.warning(
                     f"[GoogleDriveIntegration] Changes page token expired for credential='{self.credential_id}' — falling back to full sync"
                 )
-                if self.credential_id:
-                    cursors_local.pop("gdrive_changes_token", None)
+                cursors_local.pop("gdrive_changes_token", None)
                 token_expired = True
                 new_token = None
 
-            if new_token and self.credential_id:
+            if new_token:
                 cursors_local["gdrive_changes_token"] = new_token
 
         if (not stored_token and not new_roots) or token_expired:
@@ -268,11 +243,9 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                     ingested_refs=ingested_refs,
                     ingested_hashes=ingested_hashes,
                     max_file_size_mb=max_file_size_mb,
-                    latest_created_at=0,
-                    credentials=credentials,
                 )
 
-        if new_roots or not stored_token or token_expired:
+        if not stored_token or token_expired:
             if self.credential_id:
                 try:
                     result = await asyncio.to_thread(
@@ -287,6 +260,71 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
         return d_files, cursors_local
 
+    def _add_if_changed(
+        self,
+        item: dict,
+        reference: str,
+        d_files: List[DiscoveredFile],
+        ingested_refs: Dict[str, Tuple[Optional[int], Optional[str], List[str]]],
+        refs_by_file_id: Dict[str, List[str]],
+        ingested_hashes: set,
+        max_file_size_mb: int,
+        service=None,
+    ) -> None:
+        file_size = int(item.get("size", 0))
+        if file_size > max_file_size_mb * 1024 * 1024:
+            return
+
+        content_hash = item.get("md5Checksum")
+        modified = item.get("modifiedTime")
+        source_modified_at = int(datetime.fromisoformat(modified).timestamp()) if modified else None
+        source_perms = self._extract_permissions(item)
+
+        found = identify_change(
+            reference=reference,
+            file_id=item["id"],
+            ingested_refs=ingested_refs,
+            refs_by_file_id=refs_by_file_id,
+            ingested_hashes=ingested_hashes,
+            content_hash=content_hash,
+            source_modified_at=source_modified_at,
+            source_perms=source_perms,
+            perm_change_wins=_is_google_native(item.get("mimeType")),
+        )
+        d_files.extend(removals(found.stale_references))
+        change_kind = found.change_kind
+        if change_kind is None:
+            if service is None or reference not in ingested_refs:
+                return
+            try:
+                fresh = service.files().get(
+                    fileId=item["id"],
+                    fields="permissions(type,role,emailAddress,domain)",
+                    supportsAllDrives=True,
+                ).execute()
+            except Exception:
+                logger.warning(f"[GoogleDriveIntegration] permissions refresh failed for {item['id']}", exc_info=True)
+                return
+            source_perms = self._extract_permissions(fresh)
+            if sorted(source_perms) == sorted(ingested_refs[reference][2] or []):
+                return
+            change_kind = ChangeKind.PERMISSIONS_CHANGED
+
+        if content_hash and change_kind != ChangeKind.PERMISSIONS_CHANGED:
+            ingested_hashes.add(content_hash)
+
+        d_files.append(DiscoveredFile(
+            name=item["name"],
+            reference=reference,
+            permissions=source_perms,
+            content_hash=content_hash,
+            file_size=file_size,
+            mime_type=item.get("mimeType"),
+            source_modified_at=source_modified_at,
+            change_kind=change_kind,
+            previous_reference=found.previous_reference,
+        ))
+
     def _discover_folder_recursive(
         self,
         service,
@@ -296,17 +334,11 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
         ingested_refs: Dict[str, Tuple[Optional[int], Optional[str], List[str]]],
         ingested_hashes: set,
         max_file_size_mb: int,
-        latest_created_at: int,
-        credentials: OnboardingData,
     ):
         refs_by_file_id = references_by_file_id(ingested_refs)
 
         def get_files_recursive(folder_id: str):
-            nonlocal d_files
-
-            latest_iso = datetime.fromtimestamp(latest_created_at, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-
-            query = f"'{folder_id}' in parents and trashed=false and createdTime > '{latest_iso}'"
+            query = f"'{folder_id}' in parents and trashed=false"
             fields = (
                 "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,md5Checksum,parents,"
                 "permissions(type,role,emailAddress,domain))"
@@ -340,60 +372,15 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
                         reference = f"{root_selector}/{item['id']}" if root_selector else item["id"]
 
-                        file_size = int(item.get("size", 0))
-                        if file_size > max_file_size_mb * 1024 * 1024:
-                            continue
-
-                        content_hash = item.get("md5Checksum")
-
-                        source_modified_at = None
-                        modified_str = item.get("modifiedTime")
-                        if modified_str:
-                            source_modified_at = int(
-                                datetime.fromisoformat(
-                                    modified_str.replace("Z", "+00:00")
-                                ).timestamp()
-                            )
-
-                        source_perms = self._extract_permissions(item)
-                        is_native_doc = _is_google_native(item_mime)
-
-                        found = identify_change(
-                            reference=reference,
-                            file_id=item["id"],
-                            ingested_refs=ingested_refs,
-                            refs_by_file_id=refs_by_file_id,
-                            ingested_hashes=ingested_hashes,
-                            content_hash=content_hash,
-                            source_modified_at=source_modified_at,
-                            source_perms=source_perms,
-                            perm_change_wins=is_native_doc,
-                        )
-                        d_files.extend(removals(found.stale_references))
-                        if found.change_kind is None:
-                            continue
-
-                        if content_hash and found.change_kind != ChangeKind.PERMISSIONS_CHANGED:
-                            ingested_hashes.add(content_hash)
-
-                        d_files.append(DiscoveredFile(
-                            name=item["name"],
-                            reference=reference,
-                            permissions=source_perms,
-                            content_hash=content_hash,
-                            file_size=file_size,
-                            mime_type=item.get("mimeType"),
-                            source_modified_at=source_modified_at,
-                            change_kind=found.change_kind,
-                            previous_reference=found.previous_reference,
-                        ))
+                        self._add_if_changed(item, reference, d_files, ingested_refs, refs_by_file_id,
+                                             ingested_hashes, max_file_size_mb)
 
                     next_page_token = result.get("nextPageToken")
                     if not next_page_token:
                         break
 
                 except HttpError as e:
-                    if e.resp.status == 404:
+                    if e.resp.status == status.HTTP_404_NOT_FOUND:
                         raise ValueError(f"Folder not found: {folder_id}") from e
                     raise
 
@@ -412,12 +399,13 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
         """Incremental discovery using Drive Changes API.
 
         Paginates through all changes since *page_token* and returns the new
-        page token to store for the next run.
+        page token to store for the next run, or None when a file's folder could not be
+        read: the next run goes over the same changes again.
 
         Root scoping walks the parent chain of each changed file using a shared
         cache, so each folder id is resolved at most once per run.
         """
-        parent_cache: Dict[str, List[str]] = {}
+        parent_cache: Dict[str, List[str] | HttpError] = {}
 
         def _matching_root_selector(parents: List[str]) -> Optional[str]:
             """Return the configured selector for the root this file lives under.
@@ -444,17 +432,20 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                             fileId=fid, fields="parents", supportsAllDrives=True
                         ).execute()
                         parent_cache[fid] = meta.get("parents") or []
-                    except Exception:
-                        parent_cache[fid] = []
+                    except HttpError as e:
+                        parent_cache[fid] = [] if e.resp.status == status.HTTP_404_NOT_FOUND else e
+                if isinstance(parent_cache[fid], HttpError):
+                    raise parent_cache[fid]
                 to_check.extend(parent_cache[fid])
             return None
 
         refs_by_file_id = references_by_file_id(ingested_refs)
 
         new_token: Optional[str] = None
+        unresolved = False
         fields = (
             "nextPageToken,newStartPageToken,"
-            "changes(removed,fileId,file(id,name,mimeType,size,modifiedTime,md5Checksum,parents,driveId,"
+            "changes(removed,fileId,file(id,name,trashed,mimeType,size,modifiedTime,md5Checksum,parents,driveId,"
             "permissions(type,role,emailAddress,domain)))"
         )
 
@@ -468,23 +459,16 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                     supportsAllDrives=True,
                 ).execute()
             except HttpError as e:
-                if e.resp.status == 410:
+                if e.resp.status == status.HTTP_410_GONE:
                     raise ChangesTokenExpired() from e
-                logger.warning("[GoogleDriveIntegration] Changes API error", exc_info=True)
-                break
-            except Exception:
-                logger.warning("[GoogleDriveIntegration] Changes API error", exc_info=True)
-                break
+                raise
 
             for change in result.get("changes", []):
-                if change.get("removed"):
-                    removed_id = change.get("fileId")
-                    if not removed_id:
-                        continue
-                    d_files.extend(removals(refs_by_file_id.get(removed_id, [])))
+                file = change.get("file") or {}
+                if change.get("removed") or file.get("trashed"):
+                    d_files.extend(removals(refs_by_file_id.get(change.get("fileId"), [])))
                     continue
 
-                file = change.get("file")
                 if not file:
                     continue
                 if file.get("mimeType") == FOLDER_MIME:
@@ -501,85 +485,25 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                 file_id = file["id"]
                 parents = file.get("parents") or []
 
-                selector = _matching_root_selector(parents)
+                try:
+                    selector = _matching_root_selector(parents)
+                except HttpError:
+                    logger.warning(f"[GoogleDriveIntegration] folder lookup failed for {file_id}", exc_info=True)
+                    unresolved = True
+                    continue
                 if selector is None:
                     d_files.extend(removals(refs_by_file_id.get(file_id, [])))
                     continue
 
                 reference = f"{selector}/{file_id}" if selector else file_id
 
-                file_size = int(file.get("size", 0))
-                if file_size > max_file_size_mb * 1024 * 1024:
-                    continue
-
-                content_hash = file.get("md5Checksum")
-
-                source_modified_at = None
-                modified_str = file.get("modifiedTime")
-                if modified_str:
-                    source_modified_at = int(
-                        datetime.fromisoformat(modified_str.replace("Z", "+00:00")).timestamp()
-                    )
-
-                source_perms = self._extract_permissions(file)
-                is_native_doc = _is_google_native(change_mime)
-
-                found = identify_change(
-                    reference=reference,
-                    file_id=file_id,
-                    ingested_refs=ingested_refs,
-                    refs_by_file_id=refs_by_file_id,
-                    ingested_hashes=ingested_hashes,
-                    content_hash=content_hash,
-                    source_modified_at=source_modified_at,
-                    source_perms=source_perms,
-                    perm_change_wins=is_native_doc,
-                )
-                d_files.extend(removals(found.stale_references))
-                change_kind = found.change_kind
-                if change_kind is None:
-                    if reference not in ingested_refs:
-                        continue
-                    stored_perms = ingested_refs[reference][2]
-                    try:
-                        fresh = service.files().get(
-                            fileId=file_id,
-                            fields="permissions(type,role,emailAddress,domain)",
-                            supportsAllDrives=True,
-                        ).execute()
-                    except Exception:
-                        logger.warning(
-                            f"[GoogleDriveIntegration] permissions refresh failed for {file_id}",
-                            exc_info=True,
-                        )
-                        continue
-                    fresh_perms = self._extract_permissions(fresh)
-                    if sorted(fresh_perms) == sorted(stored_perms or []):
-                        continue
-                    source_perms = fresh_perms
-                    change_kind = ChangeKind.PERMISSIONS_CHANGED
-
-                if content_hash and change_kind != ChangeKind.PERMISSIONS_CHANGED:
-                    ingested_hashes.add(content_hash)
-
-                d_files.append(DiscoveredFile(
-                    name=file["name"],
-                    reference=reference,
-                    permissions=source_perms,
-                    content_hash=content_hash,
-                    file_size=file_size,
-                    mime_type=file.get("mimeType"),
-                    source_modified_at=source_modified_at,
-                    change_kind=change_kind,
-                    previous_reference=found.previous_reference,
-                ))
+                self._add_if_changed(file, reference, d_files, ingested_refs, refs_by_file_id,
+                                     ingested_hashes, max_file_size_mb, service=service)
 
             page_token = result.get("nextPageToken")
             new_token = result.get("newStartPageToken") or new_token
 
-        return new_token
-
-    # Folder resolution
+        return None if unresolved else new_token
 
     async def resolve_folder_path(self, service, name_path: str) -> str:
         """Resolve a slash-separated name path like 'Engineering/Reports' into a Drive folder ID.
@@ -649,7 +573,7 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
                 ).execute()
             )
         except HttpError as exc:
-            if exc.resp.status == 404:
+            if exc.resp.status == status.HTTP_404_NOT_FOUND:
                 raise ValueError(f"'{selector}' is neither a folder under My Drive root nor a folder ID") from exc
             raise
         if meta.get("mimeType") != FOLDER_MIME:
@@ -690,8 +614,6 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
 
         return folders[0]["id"]
 
-    # Tree browsing
-
     def _list_folder_children(self, service, folder_id: str) -> List[Dict[str, Any]]:
         """Fetch immediate subfolder metadata for a Drive folder (paginated).
 
@@ -722,18 +644,12 @@ class GoogleDriveIntegration(SourceIntegrationInterface):
         credentials: OnboardingData = await self.get_credentials()
         service = await self.get_service(service_name="drive", credentials=credentials)
 
-        if path:
-            folder_id = await self.resolve_folder_id(service=service, selector=path)
-            name_path = path.strip("/")
-        else:
-            folder_id = "root"
-            name_path = ""
-
+        name_path = path.strip("/")
         try:
+            folder_id = await self.resolve_folder_id(service=service, selector=path) if path else "root"
             children_data = await asyncio.to_thread(self._list_folder_children, service, folder_id)
-        except Exception:
-            logger.warning(f"[GoogleDriveIntegration] list_tree error for {folder_id}", exc_info=True)
-            return [], False
+        except RefreshError as exc:
+            translate_refresh_error(exc, source=self.source)
 
         return [
             ResourceNode(

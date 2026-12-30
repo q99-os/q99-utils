@@ -76,8 +76,6 @@ class AlamoIntegration(SourceIntegrationInterface):
     with them.
     """
 
-    # Credentials and URL
-
     async def _resolve_credentials(
         self, data: Optional[OnboardingData] = None
     ) -> OnboardingData:
@@ -98,12 +96,9 @@ class AlamoIntegration(SourceIntegrationInterface):
 
     @staticmethod
     def _fmt(value: Any) -> Any:
-        """Format a ``datetime`` the way Alamo expects; pass anything else through."""
         if isinstance(value, datetime):
             return value.strftime(DATE_FORMAT)
         return value
-
-    # Transport
 
     async def _call(
         self,
@@ -174,8 +169,6 @@ class AlamoIntegration(SourceIntegrationInterface):
             data=data,
         )
 
-    # Credential validation
-
     async def test_connection(self, data: Optional[OnboardingData] = None) -> None:
         """Verify the API key and tenant by making one deliberately tiny read.
 
@@ -198,8 +191,6 @@ class AlamoIntegration(SourceIntegrationInterface):
                 "Alamo's API.",
                 source=str(self.source),
             )
-
-    # Endpoints
 
     async def read_comments(
         self,

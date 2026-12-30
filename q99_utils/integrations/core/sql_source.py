@@ -23,11 +23,11 @@ class SqlIntegrationBase(SourceIntegrationInterface):
     SQL_DIALECT: str = ""
     SQL_BACKEND: str = ""
 
-    def _connection_key(self, connection_key: Optional[str] = None) -> str:
-        return str(connection_key or self.credential_id or self.source)
+    def _connection_key(self) -> str:
+        return str(self.credential_id or self.source)
 
-    async def set_live_conn(self, connection_key: Optional[str] = None) -> SqlDriver:
-        key = self._connection_key(connection_key)
+    async def set_live_conn(self) -> SqlDriver:
+        key = self._connection_key()
 
         driver = self.context.connections.get(key)
         if driver is not None:
@@ -58,13 +58,13 @@ class SqlIntegrationBase(SourceIntegrationInterface):
         driver = await self.set_live_conn()
         return await driver.get_schema(tables=tables, exclude_empty=exclude_empty)
 
-    async def close_connection(self, connection_key: Optional[str] = None) -> None:
+    async def close_connection(self) -> None:
         """Close the cached driver and drop it from the registry.
 
         Evicted before awaiting ``close()``, so a driver that fails to close
         still leaves the registry consistent.
         """
-        key = self._connection_key(connection_key)
+        key = self._connection_key()
         driver = self.context.connections.pop(key)
         if driver is None:
             return

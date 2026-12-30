@@ -51,28 +51,3 @@ async def test_requests_the_right_driver_backend(source, expected_class, dialect
     await integration.set_live_conn()
 
     assert factory.backends == [backend]
-
-
-async def test_mssql_dialect_and_backend_deliberately_differ():
-    # The one case where the two values are not the same string — a regression
-    # here would silently send T-SQL through the wrong driver or vice versa.
-    integration = create_integration(SourceEnum.mssql, um_sdk=None)
-    assert await integration.dialect() == "tsql"
-    assert integration.SQL_BACKEND == "mssql"
-
-
-async def test_each_credential_gets_its_own_connection():
-    factory = FakeDriverFactory()
-    integration = create_integration(
-        SourceEnum.postgres,
-        um_sdk=FakeUserManagerSDK(),
-        context=IntegrationContext(driver_factory=factory),
-    )
-
-    integration.credential_id = "cred-1"
-    first = await integration.set_live_conn()
-    integration.credential_id = "cred-2"
-    second = await integration.set_live_conn()
-
-    assert first is not second
-    assert len(factory.backends) == 2

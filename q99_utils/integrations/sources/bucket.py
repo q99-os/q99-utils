@@ -60,11 +60,6 @@ class BucketIntegration(SourceIntegrationInterface):
         self._external_loaded: bool = False
         self._external_creds: dict = {}
 
-    # Credential helpers
-
-    async def get_access_token(self):
-        ...
-
     def _storage(self, provider: str, with_credentials: bool = True) -> StorageService:
         factory = self.context.storage_factory
         if factory is None:
@@ -82,25 +77,22 @@ class BucketIntegration(SourceIntegrationInterface):
         """
         if self._external_loaded:
             return
-        self._external_loaded = True
 
-        try:
-            if str(self.source) == str(self.config.managed_bucket_source):
-                provider = self.context.managed_bucket
-                cached = await provider.managed_bucket() if provider else None
-                if cached:
-                    self.cloud_provider = cached.cloud_provider
-                    self.bucket_name = cached.bucket_name
-                    self._external_creds = dict(cached.storage_creds)
-                else:
-                    logger.debug("[BucketIntegration] No cached managed bucket.")
+        if str(self.source) == str(self.config.managed_bucket_source):
+            provider = self.context.managed_bucket
+            cached = await provider.managed_bucket() if provider else None
+            if cached:
+                self.cloud_provider = cached.cloud_provider
+                self.bucket_name = cached.bucket_name
+                self._external_creds = dict(cached.storage_creds)
             else:
-                creds = await super().get_credentials()
-                if getattr(creds, "url", None):
-                    self.bucket_name = str(creds.url)
-                self._extract_provider_creds_from_onboarding(creds)
-        except Exception as e:
-            logger.debug(f"[BucketIntegration] No external credentials for source={self.source}: {e}")
+                logger.debug("[BucketIntegration] No cached managed bucket.")
+        elif self.credential_id:
+            creds = await super().get_credentials()
+            if getattr(creds, "url", None):
+                self.bucket_name = str(creds.url)
+            self._extract_provider_creds_from_onboarding(creds)
+        self._external_loaded = True
 
     def _extract_provider_creds_from_onboarding(self, creds):
         if self.cloud_provider == AWS:
@@ -114,8 +106,6 @@ class BucketIntegration(SourceIntegrationInterface):
         elif self.cloud_provider == GCP:
             if getattr(creds, "api_key", None):
                 self._external_creds["service_account_json"] = creds.api_key
-
-    # Reference URI helpers
 
     @staticmethod
     def _split_reference(file_path: str) -> Tuple[Optional[str], Optional[str], str]:
@@ -148,15 +138,11 @@ class BucketIntegration(SourceIntegrationInterface):
             return None
         return [resolved_prefix, f"{resolved_prefix}/%"]
 
-    # File download (used during ingestion pipeline)
-
     async def get_files_from_path(
         self,
         file_path: str,
         metadata: Dict[str, Any] = None,
         config: Optional[Dict[str, Any]] = None,
-        *args,
-        **kwargs,
     ):
         await self._load_external_config()
 
@@ -173,23 +159,9 @@ class BucketIntegration(SourceIntegrationInterface):
         def download() -> bytes:
             return cloud_storage.download_bites_file(container=bucket_name, key=source_key).read()
 
-        try:
-            return BytesIO(await asyncio.to_thread(download))
-        except Exception:
-            logger.warning(
-                f"[BucketIntegration] Failed to fetch — provider={cloud_provider}, "
-                f"bucket={bucket_name}, key={source_key}",
-                exc_info=True,
-            )
-            return None
+        return BytesIO(await asyncio.to_thread(download))
 
-    # File discovery (used during onboarding)
-
-    async def files_discovery(
-        self,
-        bucket_name: Optional[str] = None,
-        prefix: str = "",
-    ) -> Tuple[List[DiscoveredFile], None]:
+    async def files_discovery(self) -> Tuple[List[DiscoveredFile], None]:
 
         await self._load_external_config()
         store = self.context.file_store
@@ -202,14 +174,8 @@ class BucketIntegration(SourceIntegrationInterface):
         else:
             ingested_paths = set()
 
-        resolved_bucket = bucket_name or self.bucket_name
-
-        if prefix:
-            prefixes_to_scan = [prefix]
-        else:
-            creds = await self.get_credentials()
-            configured_prefixes = creds.root_folders or []
-            prefixes_to_scan = configured_prefixes if configured_prefixes else [""]
+        creds = await self.get_credentials()
+        prefixes_to_scan = creds.root_folders or [""]
 
         all_discovered: List[DiscoveredFile] = []
         cloud_storage = self._storage(self.cloud_provider)
@@ -228,7 +194,7 @@ class BucketIntegration(SourceIntegrationInterface):
 
             try:
                 discovered_objects = await cloud_storage.files_discovery(
-                    resolved_bucket,
+                    self.bucket_name,
                     ingested_paths,
                     latest_modified_at,
                     max_file_size_mb=self.config.upload_max_size_mb,
@@ -270,7 +236,7 @@ class BucketIntegration(SourceIntegrationInterface):
             start_prefixes = [""]
 
         prefixes = [self._normalize_prefix(p) for p in start_prefixes]
-        folder_nodes, _ = await asyncio.to_thread(
+        folder_nodes, truncated = await asyncio.to_thread(
             cloud_storage.list_tree, self.bucket_name, prefixes, 1,
         )
 
@@ -287,7 +253,7 @@ class BucketIntegration(SourceIntegrationInterface):
                 for fn in nodes
             ]
 
-        return to_resource_nodes(folder_nodes), False
+        return to_resource_nodes(folder_nodes), truncated
 
 
 __all__ = ["BucketIntegration", "PROVIDER_BY_BUCKET_SOURCE"]
