@@ -187,7 +187,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             return room_type == "group"
         try:
             details = await client._json(f"/rooms/{quote(room_id, safe='')}")
-        except (ResourceNotFound, AccessDenied):
+        except ResourceNotFound:
             return False
         return details.get("type") == "group"
 
@@ -395,7 +395,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             else:
                 try:
                     message = await client._json(f"/messages/{quote(message_id, safe='')}")
-                except (ResourceNotFound, AccessDenied):
+                except ResourceNotFound:
                     removed = message_refs
                 else:
                     if not isinstance(message, dict) or message.get("id") != message_id:
@@ -607,8 +607,16 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             if recheck_start == len(transcript_refs):
                 recheck_start = 0
             recheck_refs = set(transcript_refs[recheck_start:recheck_start + MAX_TRANSCRIPT_RECHECKS])
-            transcript_ids: dict[str, set[str]] = {}
+            transcript_ids: dict[str, set[str] | None] = {}
             meeting_hosts: dict[str, list[str]] = {}
+
+            def unverified_transcript(ref: str) -> DiscoveredFile:
+                return DiscoveredFile(
+                    name=ref.rsplit("/", 1)[-1], reference=ref,
+                    permissions=[UNMAPPED], access_unverified=True,
+                    change_kind=ChangeKind.PERMISSIONS_CHANGED,
+                )
+
             for ref, previous in known.items():
                 if ref in removed_refs:
                     continue
@@ -616,8 +624,15 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                     parts = ref.split("/")
                     meeting_id, transcript_id = unquote(parts[1]), unquote(parts[3])
                     if meeting_id not in transcript_ids:
-                        transcript_ids[meeting_id] = await self._transcript_ids(client, meeting_id)
-                    if transcript_id not in transcript_ids[meeting_id]:
+                        try:
+                            transcript_ids[meeting_id] = await self._transcript_ids(client, meeting_id)
+                        except AccessDenied:
+                            transcript_ids[meeting_id] = None
+                    available = transcript_ids[meeting_id]
+                    if available is None:
+                        changes.append(unverified_transcript(ref))
+                        continue
+                    if transcript_id not in available:
                         changes.append(DiscoveredFile(
                             name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED,
                         ))
@@ -627,15 +642,24 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                             meeting = await client._json(f"/admin/meetings/{quote(meeting_id, safe='')}")
                         except ResourceNotFound:
                             meeting = {}
+                        except AccessDenied:
+                            meeting = {}
                         host = meeting.get("hostEmail")
                         meeting_hosts[meeting_id] = (
                             [PermissionTokens.email(host)] if isinstance(host, str) and "@" in host else [UNMAPPED]
                         )
                     permissions = meeting_hosts[meeting_id]
+                    if permissions == [UNMAPPED]:
+                        changes.append(unverified_transcript(ref))
+                        continue
                     if ref in recheck_refs and ref not in updated_refs:
-                        changed = await self._rechecked_transcript(
-                            client, ref, meeting_id, transcript_id, previous.content_hash, permissions,
-                        )
+                        try:
+                            changed = await self._rechecked_transcript(
+                                client, ref, meeting_id, transcript_id, previous.content_hash, permissions,
+                            )
+                        except AccessDenied:
+                            changes.append(unverified_transcript(ref))
+                            continue
                         if changed:
                             changes.append(changed)
                             continue

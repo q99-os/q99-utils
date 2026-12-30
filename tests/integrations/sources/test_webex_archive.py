@@ -8,6 +8,7 @@ import pytest
 
 from q99_utils.enums import IntegrationTypeEnum, SourceEnum
 from q99_utils.integrations.core import IntegrationContext
+from q99_utils.integrations.discovery import ChangeKind
 from q99_utils.integrations.core.exceptions import AccessDenied, IntegrationError, ResourceNotFound
 from q99_utils.integrations.ports.files import IndexedFile
 from q99_utils.integrations.sources.webex_archive import WebexArchiveIntegration, UNMAPPED
@@ -438,8 +439,7 @@ async def test_missing_deletion_event_does_not_leave_an_attachment_indexed():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [ResourceNotFound("Gone"), AccessDenied("No access")])
-async def test_unavailable_message_retires_its_indexed_attachment(failure):
+async def test_missing_message_retires_its_indexed_attachment():
     ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
     item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
     client = AsyncMock()
@@ -448,7 +448,7 @@ async def test_unavailable_message_retires_its_indexed_attachment(failure):
     async def message_or_room(path):
         if path.startswith("/rooms/"):
             return {"type": "group"}
-        raise failure
+        raise ResourceNotFound("Gone")
 
     client._json.side_effect = message_or_room
     attach_client(item, client)
@@ -456,6 +456,26 @@ async def test_unavailable_message_retires_its_indexed_attachment(failure):
     found, _ = await item.files_discovery()
 
     assert [(file.reference, file.change_kind) for file in found] == [(ref, "removed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_path", ["/rooms/", "/messages/"])
+async def test_denied_reconciliation_does_not_mark_attachment_deleted(denied_path):
+    ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
+    client = AsyncMock()
+    client._request.return_value = page([])
+
+    async def message_or_room(path):
+        if path.startswith(denied_path):
+            raise AccessDenied("No access")
+        return {"type": "group"} if path.startswith("/rooms/") else {"id": "m1", "files": []}
+
+    client._json.side_effect = message_or_room
+    attach_client(item, client)
+
+    with pytest.raises(AccessDenied):
+        await item.files_discovery()
 
 
 @pytest.mark.asyncio
@@ -1005,7 +1025,7 @@ async def test_transcript_text_rechecks_rotate_in_bounded_batches(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_transcript_recheck_denied_keeps_the_previous_access_state(monkeypatch):
+async def test_transcript_recheck_denied_suspends_access_without_removing_content(monkeypatch):
     ref = "meeting/meeting1/transcript/t1"
     item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
     real_client = httpx.AsyncClient
@@ -1026,8 +1046,39 @@ async def test_transcript_recheck_denied_keeps_the_previous_access_state(monkeyp
         api_key="company-token", refresh_token="refresh", client_id="app", client_secret="secret",
     )))
 
-    with pytest.raises(AccessDenied):
-        await item.files_discovery()
+    found, _ = await item.files_discovery()
+
+    assert len(found) == 1
+    assert found[0].reference == ref
+    assert found[0].change_kind == ChangeKind.PERMISSIONS_CHANGED
+    assert found[0].permissions == [UNMAPPED]
+    assert found[0].access_unverified is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("denied_at", ["meeting", "download"])
+async def test_transcript_access_denied_after_listing_is_suspended(denied_at):
+    ref = "meeting/meeting1/transcript/t1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
+    client = AsyncMock()
+
+    async def request(path, *, params=None, **kwargs):
+        return page([{"id": "t1"}]) if path == "/meetingTranscripts" else page([])
+
+    client._request.side_effect = request
+    if denied_at == "meeting":
+        client._json.side_effect = AccessDenied("Meeting denied")
+    else:
+        client._json.return_value = {"hostEmail": "host@example.com"}
+    client.download.side_effect = AccessDenied("Transcript denied")
+    attach_client(item, client, preserve_pages=True)
+
+    found, _ = await item.files_discovery()
+
+    assert len(found) == 1
+    assert found[0].reference == ref
+    assert found[0].change_kind == ChangeKind.PERMISSIONS_CHANGED
+    assert found[0].access_unverified is True
 
 
 @pytest.mark.asyncio
