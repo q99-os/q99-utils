@@ -262,7 +262,7 @@ async def test_previously_indexed_direct_message_is_removed_on_next_sync():
 async def test_deselected_content_is_removed_but_old_selected_content_is_retained():
     now = datetime.now(timezone.utc)
     known = {
-        "room/old/message/one/attachment/file": IndexedFile(int((now - timedelta(days=91)).timestamp()), None, []),
+        "room/old/message/one/attachment/file": IndexedFile(int((now - timedelta(days=120)).timestamp()), None, []),
         "room/other/message/two/attachment/file": IndexedFile(int(now.timestamp()), None, []),
     }
     item = integration(known)
