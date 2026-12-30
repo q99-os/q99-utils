@@ -18,7 +18,8 @@ def register(*sources: SourceEnum | str):
     Varargs because s3/blob/gcs all share the bucket integration.
     """
 
-    def decorator(cls: Type[SourceIntegrationInterface]) -> Type[SourceIntegrationInterface]:
+    # Hands back the class as it came in, so type checkers still see its own methods.
+    def decorator[Integration: type[SourceIntegrationInterface]](cls: Integration) -> Integration:
         for source in sources:
             _REGISTRY[str(source)] = cls
         return cls
