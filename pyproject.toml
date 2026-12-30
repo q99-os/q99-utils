@@ -28,9 +28,19 @@ openwells = [
 app_platform = [
     "fastmcp>=4.1,<5",
 ]
+# Quantum computers through QDMI (MQT Core). The current Braket, IBM and IQM
+# QDMI devices need 4.3 or later; it bundles the free DDSIM simulator used in
+# tests. Upgrade it together with those device packages, which don't declare it.
+quantum = [
+    "mqt-core==4.3.0",
+    "qiskit-ibm-runtime==0.52.1",
+    "boto3>=1.43,<2",
+]
 
 [dependency-groups]
 dev = [
+    # Lets plain `uv run pytest` run the QDMI tests; the version stays in the extra.
+    "q99-utils[quantum]",
     "pip-audit==2.10.0",
     "bandit==1.9.4",
     "pytest==9.0.3",
