@@ -460,9 +460,9 @@ async def test_missing_message_retires_its_indexed_attachment():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("denied_path", ["/rooms/", "/messages/"])
-async def test_denied_reconciliation_does_not_mark_attachment_deleted(denied_path):
+async def test_denied_reconciliation_suspends_indexed_attachment(denied_path):
     ref = "room/r1/message/m1/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
-    item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("former@example.com")])})
     client = AsyncMock()
     client._request.return_value = page([])
 
@@ -474,8 +474,48 @@ async def test_denied_reconciliation_does_not_mark_attachment_deleted(denied_pat
     client._json.side_effect = message_or_room
     attach_client(item, client)
 
-    with pytest.raises(AccessDenied):
-        await item.files_discovery()
+    found, _ = await item.files_discovery()
+
+    assert [(file.reference, file.change_kind, file.permissions, file.access_unverified) for file in found] == [
+        (ref, ChangeKind.PERMISSIONS_CHANGED, [UNMAPPED], True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_denied_new_room_keeps_creation_event_pending():
+    item = integration()
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "messages", "type": "created",
+        "data": {"id": "m1", "roomId": "r1", "roomType": "unknown", "files": ["file"]},
+    }])
+    client._json.side_effect = AccessDenied("Room denied")
+    attach_client(item, client)
+
+    found, checkpoint = await item.files_discovery()
+
+    assert found == []
+    assert "message:r1:m1" in checkpoint["webex_pending_events"]
+
+
+@pytest.mark.asyncio
+async def test_denied_creation_event_also_suspends_known_attachments_in_that_room():
+    ref = "room/r1/message/older/attachment/https%3A%2F%2Fwebexapis.com%2Fv1%2Fcontents%2Fold"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("former@example.com")])})
+    client = AsyncMock()
+    client._request.return_value = page([{
+        "resource": "messages", "type": "created",
+        "data": {"id": "newer", "roomId": "r1", "roomType": "unknown", "files": ["file"]},
+    }])
+    client._json.side_effect = AccessDenied("Room denied")
+    attach_client(item, client)
+
+    found, checkpoint = await item.files_discovery()
+
+    assert [(file.reference, file.permissions, file.access_unverified) for file in found] == [
+        (ref, [UNMAPPED], True),
+    ]
+    assert "message:r1:newer" in checkpoint["webex_pending_events"]
 
 
 @pytest.mark.asyncio

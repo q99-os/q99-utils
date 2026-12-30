@@ -60,7 +60,7 @@ def _attachment_ref(room_id: str, message_id: str, url: str) -> str:
     return f"room/{quote(room_id, safe='')}/message/{quote(message_id, safe='')}/attachment/{quote(url, safe='')}"
 
 
-def _unverified_transcript(ref: str) -> DiscoveredFile:
+def _unverified_content(ref: str) -> DiscoveredFile:
     return DiscoveredFile(
         name=ref.rsplit("/", 1)[-1], reference=ref,
         permissions=[UNMAPPED], access_unverified=True,
@@ -300,7 +300,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 meeting = await client._json(f"/admin/meetings/{quote(meeting_id, safe='')}")
             except AccessDenied:
                 if ref in known:
-                    return _unverified_transcript(ref)
+                    return _unverified_content(ref)
                 skipped["missing_host"] += 1
                 return None
             except ResourceNotFound:
@@ -314,7 +314,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             clean = await self._transcript_text(client, meeting_id, transcript_id)
         except AccessDenied:
             if ref in known:
-                return _unverified_transcript(ref)
+                return _unverified_content(ref)
             skipped["unavailable"] += 1
             return None
         except ResourceNotFound:
@@ -389,7 +389,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
     async def _recheck_attachments(
         self, client: WebexClient, known: dict, current: dict, retention_cutoff: datetime,
         deleted_message_prefixes: set[str], removed_refs: set[str], added_refs: set[str],
-        group_room: Callable[[str], Awaitable[bool]],
+        group_room: Callable[[str], Awaitable[bool | None]],
         acl: Callable[[str], Awaitable[list[str]]], skipped: Counter[str],
     ) -> list[DiscoveredFile]:
         """Reconcile a bounded slice of indexed messages in case a deletion event was missed."""
@@ -408,38 +408,47 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         changes: list[DiscoveredFile] = []
         for (room_id, message_id), message_refs in messages.items():
             prefix = _attachment_ref(room_id, message_id, "")
-            if prefix in deleted_message_prefixes or not await group_room(room_id):
+            if prefix in deleted_message_prefixes:
                 removed = message_refs
             else:
-                try:
-                    message = await client._json(f"/messages/{quote(message_id, safe='')}")
-                except ResourceNotFound:
+                is_group = await group_room(room_id)
+                if is_group is None:
+                    continue
+                if not is_group:
                     removed = message_refs
                 else:
-                    if not isinstance(message, dict) or message.get("id") != message_id:
-                        raise IntegrationError("Webex returned an invalid message for attachment reconciliation.")
-                    files = message.get("files") or []
-                    if not isinstance(files, list) or any(not isinstance(url, str) for url in files):
-                        raise IntegrationError("Webex returned invalid message attachments.")
-                    live_refs = {_attachment_ref(room_id, message_id, url) for url in files}
-                    removed = [ref for ref in message_refs if ref not in live_refs]
-                    new_urls = [url for url in files
-                                if _attachment_ref(room_id, message_id, url) not in known
-                                and _attachment_ref(room_id, message_id, url) not in added_refs]
-                    if new_urls:
-                        created = message.get("created")
-                        if not created:
-                            timestamp = next((known[ref].source_modified_at for ref in message_refs
-                                              if known[ref].source_modified_at is not None), None)
-                            created = datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None
-                        if created and (_date(created) or 0) >= int(retention_cutoff.timestamp()):
-                            new_files = await self._created_message(
-                                {"data": {"id": message_id, "roomId": room_id,
-                                          "personEmail": message.get("personEmail")}, "created": created},
-                                client, known, acl, skipped, verified_files=new_urls,
-                            )
-                            changes.extend(new_files)
-                            added_refs.update(file.reference for file in new_files)
+                    try:
+                        message = await client._json(f"/messages/{quote(message_id, safe='')}")
+                    except ResourceNotFound:
+                        removed = message_refs
+                    except AccessDenied:
+                        changes.extend(_unverified_content(ref) for ref in message_refs)
+                        continue
+                    else:
+                        if not isinstance(message, dict) or message.get("id") != message_id:
+                            raise IntegrationError("Webex returned an invalid message for attachment reconciliation.")
+                        files = message.get("files") or []
+                        if not isinstance(files, list) or any(not isinstance(url, str) for url in files):
+                            raise IntegrationError("Webex returned invalid message attachments.")
+                        live_refs = {_attachment_ref(room_id, message_id, url) for url in files}
+                        removed = [ref for ref in message_refs if ref not in live_refs]
+                        new_urls = [url for url in files
+                                    if _attachment_ref(room_id, message_id, url) not in known
+                                    and _attachment_ref(room_id, message_id, url) not in added_refs]
+                        if new_urls:
+                            created = message.get("created")
+                            if not created:
+                                timestamp = next((known[ref].source_modified_at for ref in message_refs
+                                                  if known[ref].source_modified_at is not None), None)
+                                created = datetime.fromtimestamp(timestamp, timezone.utc).isoformat() if timestamp else None
+                            if created and (_date(created) or 0) >= int(retention_cutoff.timestamp()):
+                                new_files = await self._created_message(
+                                    {"data": {"id": message_id, "roomId": room_id,
+                                              "personEmail": message.get("personEmail")}, "created": created},
+                                    client, known, acl, skipped, verified_files=new_urls,
+                                )
+                                changes.extend(new_files)
+                                added_refs.update(file.reference for file in new_files)
             for ref in removed:
                 if ref not in removed_refs:
                     changes.append(DiscoveredFile(
@@ -506,7 +515,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         pending_events = dict(current.get("webex_pending_events") or {})
         new_pending: dict[str, dict] = {}
         room_acl: dict[str, list[str]] = {}
-        group_rooms: dict[str, bool] = {}
+        group_rooms: dict[str, bool | None] = {}
         deleted_message_prefixes: set[str] = set(current.get("webex_deleted_messages") or [])
 
         async def acl(room_id: str) -> list[str]:
@@ -514,9 +523,12 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 room_acl[room_id] = await self._room_permissions(client, room_id)
             return room_acl[room_id]
 
-        async def group_room(room_id: str, room_type: str | None = None) -> bool:
+        async def group_room(room_id: str, room_type: str | None = None) -> bool | None:
             if room_id not in group_rooms:
-                group_rooms[room_id] = await self._is_group_room(client, room_id, room_type)
+                try:
+                    group_rooms[room_id] = await self._is_group_room(client, room_id, room_type)
+                except AccessDenied:
+                    group_rooms[room_id] = None
             return group_rooms[room_id]
 
         async def created_event(event: dict) -> None:
@@ -526,14 +538,20 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 room_id = data.get("roomId")
                 if not (room_id and data.get("files") and self._selected(
                     f"room/{quote(room_id, safe='')}", roots,
-                ) and await group_room(room_id, data.get("roomType"))):
+                )):
                     return
                 if _attachment_ref(room_id, data.get("id"), "") in deleted_message_prefixes:
                     return
                 key = f"message:{room_id}:{data.get('id')}"
                 new_pending.pop(key, None)
+                is_group = await group_room(room_id, data.get("roomType"))
+                if is_group is False:
+                    return
                 before = skipped["unavailable"]
-                changes.extend(await self._created_message(event, client, known, acl, skipped))
+                if is_group is None:
+                    skipped["unavailable"] += 1
+                else:
+                    changes.extend(await self._created_message(event, client, known, acl, skipped))
                 if skipped["unavailable"] > before:
                     # Keep only identifiers. The retry fetches the current message and file URLs.
                     new_pending[key] = {
@@ -616,6 +634,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 client, known, current, retention_cutoff, deleted_message_prefixes,
                 removed_refs, added_refs, group_room, acl, skipped,
             ))
+            unverified_refs.update(change.reference for change in changes if change.access_unverified)
             transcript_refs = sorted(
                 ref for ref in known if ref.startswith("meeting/")
                 and "/transcript/" in ref and len(ref.split("/")) == 4
@@ -642,7 +661,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                             transcript_ids[meeting_id] = None
                     available = transcript_ids[meeting_id]
                     if available is None:
-                        changes.append(_unverified_transcript(ref))
+                        changes.append(_unverified_content(ref))
                         continue
                     if transcript_id not in available:
                         changes.append(DiscoveredFile(
@@ -662,7 +681,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                         )
                     permissions = meeting_hosts[meeting_id]
                     if permissions == [UNMAPPED]:
-                        changes.append(_unverified_transcript(ref))
+                        changes.append(_unverified_content(ref))
                         continue
                     if ref in recheck_refs and ref not in updated_refs:
                         try:
@@ -670,7 +689,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                                 client, ref, meeting_id, transcript_id, previous.content_hash, permissions,
                             )
                         except AccessDenied:
-                            changes.append(_unverified_transcript(ref))
+                            changes.append(_unverified_content(ref))
                             continue
                         if changed:
                             changes.append(changed)
@@ -686,7 +705,11 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 if not ref.startswith("room/"):
                     continue
                 room_id = unquote(ref.split("/", 2)[1])
-                if not await group_room(room_id):
+                is_group = await group_room(room_id)
+                if is_group is None:
+                    changes.append(_unverified_content(ref))
+                    continue
+                if not is_group:
                     changes.append(DiscoveredFile(
                         name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED,
                     ))
