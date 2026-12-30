@@ -56,10 +56,163 @@ def _attachment_ref(room_id: str, message_id: str, url: str) -> str:
     return f"room/{quote(room_id, safe='')}/message/{quote(message_id, safe='')}/attachment/{quote(url, safe='')}"
 
 
+def _transcript_window(end: datetime, index: int) -> tuple[str, str] | None:
+    """Webex permits at most 30 days per compliance transcript request."""
+    oldest = end - timedelta(days=INITIAL_EVENT_LOOKBACK_DAYS)
+    to = end - timedelta(days=29 * index)
+    if to <= oldest:
+        return None
+    start = max(oldest, to - timedelta(days=29))
+    # The compliance endpoint rejects ISO strings with an offset or fractions.
+    return start.strftime("%Y-%m-%dT%H:%M:%SZ"), to.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @register(SourceEnum.webex_archive)
 class WebexArchiveIntegration(SourceIntegrationInterface):
+    async def _transcript_sites(self, client: WebexClient) -> list[str]:
+        """Find meeting sites without requiring an additional OAuth scope."""
+        sites: set[str] = set()
+        for endpoint in ("/meetingTranscripts", "/admin/recordings"):
+            try:
+                response = await client._request(endpoint, params={"max": 100})
+            except (AccessDenied, ResourceNotFound):
+                continue
+            for _ in range(MAX_EVENT_PAGES):
+                items = response.json().get("items")
+                if not isinstance(items, list):
+                    raise IntegrationError("Webex returned an invalid meeting site page.")
+                sites.update(
+                    item["siteUrl"] for item in items
+                    if isinstance(item, dict) and isinstance(item.get("siteUrl"), str)
+                    and item["siteUrl"]
+                )
+                next_page = (response.links.get("next") or {}).get("url")
+                if not next_page:
+                    break
+                response = await client._request("", absolute_url=next_page)
+        return sorted(sites)
+
+    async def _listed_transcripts(
+        self, client: WebexClient, known: dict, roots: list[str], skipped: Counter[str],
+        current: dict, seen: set[tuple[str, str]], end: datetime, page_budget: int,
+    ) -> tuple[list[DiscoveredFile], bool]:
+        """Scan compliance transcript pages with a checkpoint shared with event discovery."""
+        if page_budget < 1:
+            return [], True
+        sites = current.get("webex_transcript_sites")
+        if sites is None:
+            sites = await self._transcript_sites(client)
+            current["webex_transcript_sites"] = sites
+        if not sites:
+            skipped["meeting_site_unavailable"] += 1
+            return [], False
+
+        site_index = int(current.get("webex_transcript_site_index") or 0)
+        window_index = int(current.get("webex_transcript_window_index") or 0)
+        next_url = current.get("webex_transcript_next")
+        changes: list[DiscoveredFile] = []
+        deleted: set[str] = set()
+        pages = 0
+        while site_index < len(sites) and pages < page_budget:
+            window = _transcript_window(end, window_index)
+            if window is None:
+                site_index, window_index, next_url = site_index + 1, 0, None
+                continue
+            response = await client._request(
+                "" if next_url else "/admin/meetingTranscripts",
+                absolute_url=next_url,
+                params=None if next_url else {
+                    "siteUrl": sites[site_index], "from": window[0], "to": window[1], "max": 100,
+                },
+            )
+            pages += 1
+            items = response.json().get("items")
+            if not isinstance(items, list):
+                raise IntegrationError("Webex returned an invalid transcript page.")
+            for data in items:
+                if not isinstance(data, dict):
+                    continue
+                meeting_id, transcript_id = data.get("meetingId"), data.get("id")
+                if not (isinstance(meeting_id, str) and isinstance(transcript_id, str)):
+                    continue
+                key = (meeting_id, transcript_id)
+                if not self._selected(f"meeting/{quote(meeting_id, safe='')}", roots):
+                    continue
+                ref = f"meeting/{quote(meeting_id, safe='')}/transcript/{quote(transcript_id, safe='')}"
+                if data.get("status") == "deleted":
+                    if ref not in deleted and (ref in known or key in seen):
+                        changes.append(DiscoveredFile(
+                            name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED,
+                        ))
+                        deleted.add(ref)
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                transcript = await self._created_transcript(
+                    {"data": data, "created": data.get("startTime")}, client, known, skipped,
+                )
+                if transcript:
+                    changes.append(transcript)
+            next_url = (response.links.get("next") or {}).get("url")
+            if not next_url:
+                window_index += 1
+        current.update(
+            webex_transcript_site_index=site_index,
+            webex_transcript_window_index=window_index,
+        )
+        if next_url:
+            current["webex_transcript_next"] = next_url
+        else:
+            current.pop("webex_transcript_next", None)
+        return changes, site_index < len(sites)
+
+    async def _meeting_tree(self, client: WebexClient, end: datetime) -> tuple[list[ResourceNode], bool]:
+        meetings: dict[str, dict] = {}
+        pages = 0
+        for site in await self._transcript_sites(client):
+            window_index = 0
+            while window := _transcript_window(end, window_index):
+                next_url = None
+                while True:
+                    response = await client._request(
+                        "" if next_url else "/admin/meetingTranscripts",
+                        absolute_url=next_url,
+                        params=None if next_url else {
+                            "siteUrl": site, "from": window[0], "to": window[1], "max": 100,
+                        },
+                    )
+                    pages += 1
+                    items = response.json().get("items")
+                    if not isinstance(items, list):
+                        raise IntegrationError("Webex returned an invalid transcript page.")
+                    meetings.update({
+                        data["meetingId"]: data for data in items
+                        if isinstance(data, dict) and isinstance(data.get("meetingId"), str)
+                        and data.get("status") != "deleted"
+                    })
+                    next_url = (response.links.get("next") or {}).get("url")
+                    if pages >= MAX_EVENT_PAGES:
+                        return self._meeting_nodes(meetings), True
+                    if not next_url:
+                        break
+                window_index += 1
+        return self._meeting_nodes(meetings), False
+
+    @staticmethod
+    def _meeting_nodes(meetings: dict[str, dict]) -> list[ResourceNode]:
+        nodes = []
+        for meeting_id, data in meetings.items():
+            date = _date(data.get("startTime"))
+            day = datetime.fromtimestamp(date, timezone.utc).strftime("%Y-%m-%d") if date else None
+            title = " · ".join(str(part) for part in (data.get("meetingTopic") or meeting_id, day) if part)
+            nodes.append(ResourceNode(
+                name=title, path=f"meeting/{quote(meeting_id, safe='')}", node_type="folder",
+            ))
+        return sorted(nodes, key=lambda node: node.name.casefold())
+
     async def list_tree(self, path: str = "") -> tuple[list[ResourceNode], bool]:
-        """Browse spaces and meetings seen in compliance events during the last 90 days."""
+        """Browse spaces and meetings found in the last 90 days."""
         if not path:
             return [
                 ResourceNode(name="Spaces", path="room", node_type="folder", has_children=True),
@@ -70,8 +223,10 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
 
         client = await self.client()
         now = datetime.now(timezone.utc)
-        resource = "messages" if path == "room" else "meetingTranscripts"
-        seen: dict[str, tuple[dict, str | None]] = {}
+        if path == "meeting":
+            return await self._meeting_tree(client, now)
+        resource = "messages"
+        seen: dict[str, dict] = {}
         next_url = None
         for _ in range(MAX_EVENT_PAGES):
             response = await client._request(
@@ -88,34 +243,28 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 if (event.get("resource"), event.get("type")) != (resource, "created"):
                     continue
                 data = event.get("data") or {}
-                identifier = data.get("roomId" if path == "room" else "meetingId")
-                if isinstance(identifier, str) and identifier and (path == "meeting" or data.get("files")):
-                    seen[identifier] = (data, event.get("created"))
+                identifier = data.get("roomId")
+                if isinstance(identifier, str) and identifier and data.get("files"):
+                    seen[identifier] = data
             next_url = (response.links.get("next") or {}).get("url")
             if not next_url:
                 break
 
         nodes = []
-        for identifier, (data, created) in seen.items():
+        for identifier, data in seen.items():
             if path == "room" and data.get("roomType") == "direct":
                 continue
             title = data.get("title") or data.get("meetingTitle") or identifier
             details = {}
-            if path == "meeting" or title == identifier or (path == "room" and data.get("roomType") != "group"):
-                endpoint = "/rooms" if path == "room" else "/admin/meetings"
+            if title == identifier or data.get("roomType") != "group":
                 try:
-                    details = await client._json(f"{endpoint}/{quote(identifier, safe='')}")
+                    details = await client._json(f"/rooms/{quote(identifier, safe='')}")
                     title = details.get("title") or title
                 except (ResourceNotFound, AccessDenied):
-                    if path == "room" and data.get("roomType") != "group":
+                    if data.get("roomType") != "group":
                         continue
-            if path == "room" and data.get("roomType") != "group" and details.get("type") != "group":
+            if data.get("roomType") != "group" and details.get("type") != "group":
                 continue
-            if path == "meeting":
-                date = _date(details.get("start") or data.get("start") or created)
-                day = datetime.fromtimestamp(date, timezone.utc).strftime("%Y-%m-%d") if date else None
-                host = details.get("hostEmail") or data.get("hostEmail")
-                title = " · ".join(str(part) for part in (title, day, host) if part)
             nodes.append(ResourceNode(
                 name=str(title), path=f"{path}/{quote(identifier, safe='')}", node_type="folder",
             ))
@@ -128,7 +277,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         return any(reference == root or reference.startswith(root + "/") for root in roots)
 
     def has_more_discovery_pages(self, cursors: dict | None) -> bool:
-        return "webex_events_stream" in (cursors or {}) or bool((cursors or {}).get("webex_events_next"))
+        return "webex_events_stream" in (cursors or {}) or bool((cursors or {}).get("webex_transcript_pending"))
 
     def discovery_metrics(self, cursors: dict | None) -> dict:
         return {"skipped": (cursors or {}).get("webex_skipped")}
@@ -338,8 +487,10 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             stream_index = int(current.get("webex_events_stream") or 0)
         except (TypeError, ValueError):
             stream_index = 0
-        if not 0 <= stream_index < len(EVENT_STREAMS):
+        if not 0 <= stream_index < len(EVENT_STREAMS) + int(bool(current.get("webex_transcript_pending"))):
             stream_index = 0
+            next_url = None
+        if stream_index == len(EVENT_STREAMS):
             next_url = None
         resuming_window = bool(next_url or "webex_events_stream" in current)
         if next_url and "webex_events_stream" not in current:
@@ -441,11 +592,25 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             if not next_url:
                 stream_index += 1
 
-        if stream_index == len(EVENT_STREAMS):
+        transcript_pending = False
+        if stream_index == len(EVENT_STREAMS) and any(
+            root == "meeting" or root.startswith("meeting/") for root in roots
+        ):
+            listed, transcript_pending = await self._listed_transcripts(
+                client, known, roots, skipped, current, seen_transcripts, window_end_at,
+                max_event_pages - pages,
+            )
+            changes.extend(listed)
+
+        if stream_index == len(EVENT_STREAMS) and not transcript_pending:
             removed_refs = {change.reference for change in changes if change.change_kind == ChangeKind.REMOVED}
+            refreshed_permissions = {
+                change.reference for change in changes
+                if change.change_kind == ChangeKind.PERMISSIONS_CHANGED
+            }
             meeting_hosts: dict[str, list[str]] = {}
             for ref, previous in known.items():
-                if ref in removed_refs:
+                if ref in removed_refs or ref in refreshed_permissions:
                     continue
                 if ref.startswith("meeting/") and "/transcript/" in ref and len(ref.split("/")) == 4:
                     parts = ref.split("/")
@@ -488,19 +653,36 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 if change.change_kind == ChangeKind.REMOVED
                 or not any(change.reference.startswith(prefix) for prefix in deleted_message_prefixes)
             ]
+        removed_transcripts = {
+            change.reference for change in changes
+            if change.change_kind == ChangeKind.REMOVED and change.reference.startswith("meeting/")
+        }
+        if removed_transcripts:
+            changes = [
+                change for change in changes
+                if change.change_kind == ChangeKind.REMOVED or change.reference not in removed_transcripts
+            ]
 
-        if stream_index < len(EVENT_STREAMS):
+        if stream_index < len(EVENT_STREAMS) or transcript_pending:
             current.update(webex_events_stream=stream_index, webex_events_from=since, webex_events_to=window_end)
-            if next_url:
+            if next_url and stream_index < len(EVENT_STREAMS):
                 current["webex_events_next"] = next_url
             else:
                 current.pop("webex_events_next", None)
             current["webex_deleted_messages"] = sorted(deleted_message_prefixes)
+            if transcript_pending:
+                current["webex_transcript_pending"] = True
         else:
             current.pop("webex_events_next", None)
             current.pop("webex_events_stream", None)
             current.pop("webex_events_to", None)
             current.pop("webex_deleted_messages", None)
+            for key in (
+                "webex_transcript_pending", "webex_transcript_sites",
+                "webex_transcript_site_index", "webex_transcript_window_index",
+                "webex_transcript_next",
+            ):
+                current.pop(key, None)
             current["webex_events_from"] = window_end
         current["webex_skipped"] = dict(skipped)
         return changes, current

@@ -160,6 +160,19 @@ async def test_external_content_links_are_rejected_before_network(install_transp
 
 
 @pytest.mark.asyncio
+async def test_compliance_pagination_accepts_only_the_expected_webex_path(install_transport, credentials):
+    requests = []
+    install_transport(lambda request: requests.append(request) or httpx.Response(200, json={"items": []}))
+    client = WebexClient(credentials)
+
+    await client._request("", absolute_url="https://webexapis.com/v1/admin/meetingTranscripts?page=2")
+    await client._request("", absolute_url="https://webexapis.com/v1/admin/recordings?page=2")
+    with pytest.raises(ValueError, match="Only supported Webex API"):
+        await client._request("", absolute_url="https://webexapis.com/v1/admin/people?page=2")
+    assert len(requests) == 2
+
+
+@pytest.mark.asyncio
 async def test_gone_content_is_treated_as_unavailable(install_transport, credentials):
     install_transport(lambda request: httpx.Response(410))
     client = WebexClient(credentials)
