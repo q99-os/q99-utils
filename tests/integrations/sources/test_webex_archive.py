@@ -212,21 +212,30 @@ async def test_previously_indexed_direct_message_is_removed_on_next_sync():
 
 
 @pytest.mark.asyncio
-async def test_deselected_and_older_webex_content_is_removed():
+async def test_deselected_content_is_removed_but_older_selected_content_remains():
     now = datetime.now(timezone.utc)
     known = {
-        "room/old/message/one/attachment/file": IndexedFile(int((now - timedelta(days=91)).timestamp()), None, []),
+        "room/old/message/one/attachment/file": IndexedFile(int((now - timedelta(days=120)).timestamp()), None, []),
         "room/other/message/two/attachment/file": IndexedFile(int(now.timestamp()), None, []),
     }
     item = integration(known)
     item.get_credentials.return_value.root_folders = ["room/old"]
     client = AsyncMock()
     client._request.return_value = page([])
-    item.client = AsyncMock(return_value=client)
+    client._json.side_effect = lambda path: (
+        {"type": "group"} if path.startswith("/rooms/") else {"id": "one", "files": ["file"]}
+    )
+    attach_client(item, client)
 
     changes, _ = await item.files_discovery()
 
-    assert {change.reference for change in changes if change.change_kind == "removed"} == set(known)
+    assert {change.reference for change in changes if change.change_kind == "removed"} == {
+        "room/other/message/two/attachment/file",
+    }
+    assert not any(
+        change.reference == "room/old/message/one/attachment/file" and change.change_kind == ChangeKind.REMOVED
+        for change in changes
+    )
 
 
 @pytest.mark.asyncio
@@ -1139,6 +1148,11 @@ async def test_transcript_text_rechecks_rotate_in_bounded_batches(monkeypatch):
     assert "webex_transcript_recheck_after" not in cursor
     assert client.download.await_count == 2
 
+    item.load_sync_cursors.return_value = cursor
+    third, _ = await item.files_discovery()
+    assert third == []
+    assert client.download.await_count == 2
+
 
 @pytest.mark.asyncio
 async def test_transcript_recheck_denied_suspends_access_without_removing_content(monkeypatch):
@@ -1202,12 +1216,22 @@ async def test_existing_transcript_denied_during_event_replay_is_suspended():
     ref = "meeting/meeting1/transcript/t1"
     item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
     client = AsyncMock()
-    client._request.return_value = page([{
+    event = {
         "resource": "meetingTranscripts", "type": "created",
         "data": {"id": "t1", "meetingId": "meeting1", "hostEmail": "host@example.com"},
-    }])
+    }
+
+    async def request(path, *, params=None, **kwargs):
+        if path == "/meetingTranscripts":
+            return page([{"id": "t1"}])
+        if path == "/events" and params["resource"] == "meetingTranscripts":
+            return page([event])
+        return page([])
+
+    client._request.side_effect = request
+    client._json.return_value = {"hostEmail": "host@example.com"}
     client.download.side_effect = AccessDenied("Transcript denied")
-    attach_client(item, client)
+    attach_client(item, client, preserve_pages=True)
 
     found, _ = await item.files_discovery()
 
@@ -1215,6 +1239,39 @@ async def test_existing_transcript_denied_during_event_replay_is_suspended():
     assert found[0].reference == ref
     assert found[0].access_unverified is True
     assert found[0].change_kind == ChangeKind.PERMISSIONS_CHANGED
+
+
+@pytest.mark.asyncio
+async def test_large_initial_event_window_resumes_all_pages_without_restarting():
+    item = integration()
+    client = AsyncMock()
+    state = {}
+    seen = []
+    windows = []
+
+    async def request(path, *, params=None, absolute_url=None, **kwargs):
+        if absolute_url:
+            number = int(absolute_url.rsplit("=", 1)[-1])
+        elif path == "/events" and (params["resource"], params["type"]) == ("messages", "deleted"):
+            number = 0
+            windows.append((params["from"], params["to"]))
+        elif path == "/events":
+            windows.append((params["from"], params["to"]))
+            return page([])
+        else:
+            return page([])
+        seen.append(number)
+        return page([], f"https://webexapis.com/v1/events?after={number + 1}" if number < 59 else None)
+
+    client._request.side_effect = request
+    item.client = AsyncMock(return_value=client)
+    item.load_sync_cursors = AsyncMock(side_effect=lambda: dict(state))
+    for _ in range(4):
+        _, state = await item.files_discovery(max_event_pages=20)
+
+    assert seen == list(range(60))
+    assert len(set(windows)) == 1
+    assert not item.has_more_discovery_pages(state)
 
 
 @pytest.mark.asyncio

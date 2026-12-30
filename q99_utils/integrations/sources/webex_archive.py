@@ -393,6 +393,16 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         if not isinstance(host, str) or "@" not in host:
             skipped["missing_host"] += 1
             return None
+        permissions = [PermissionTokens.email(host)]
+        previous = known.get(ref)
+        if previous:
+            if _source_permissions(previous.permissions) != permissions:
+                return DiscoveredFile(
+                    name=ref.rsplit("/", 1)[-1], reference=ref,
+                    source_owner=host.strip().lower(), permissions=permissions,
+                    change_kind=ChangeKind.PERMISSIONS_CHANGED,
+                )
+            return None
         try:
             clean = await self._transcript_text(client, meeting_id, transcript_id)
         except AccessDenied:
@@ -410,18 +420,14 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             skipped["empty_or_too_short"] += 1
             return None
 
-        permissions = [PermissionTokens.email(host)]
         encoded = clean.encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()
-        previous = known.get(ref)
-        if previous and previous.content_hash == digest and _source_permissions(previous.permissions) == permissions:
-            return None
         return DiscoveredFile(
             name=f"Webex transcript {meeting_id}.txt", reference=ref,
             mime_type="text/plain", file_size=len(encoded), content_hash=digest,
             source_owner=host.strip().lower(),
             source_modified_at=_date(event.get("created")), permissions=permissions,
-            change_kind=ChangeKind.UPDATED if previous else ChangeKind.ADDED,
+            change_kind=ChangeKind.ADDED,
         )
 
     async def _transcript_ids(self, client: WebexClient, meeting_id: str) -> set[str]:
@@ -573,26 +579,27 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 parsed_since = parsed_since.replace(tzinfo=timezone.utc)
         except (AttributeError, ValueError):
             parsed_since = oldest
-        since = max(parsed_since, oldest).isoformat()
-        if parsed_since < oldest:
+        # Keep the original window while paging. Comparing against `oldest`
+        # would invalidate it on the very next call as the clock moves forward.
+        if parsed_since < retention_cutoff:
             next_url = None
             stream_index = 0
             resuming_window = False
             window_end = now.isoformat()
+            parsed_since = oldest
+        since = (parsed_since if resuming_window else max(parsed_since, oldest)).isoformat()
         known = await self.context.file_store.indexed_files(
             credential_id=self.credential_id, source=str(self.source),
         ) if self.credential_id and self.context.file_store else {}
         changes: list[DiscoveredFile] = []
-        for ref, previous in known.items():
-            too_old = previous.source_modified_at is not None and previous.source_modified_at < int(retention_cutoff.timestamp())
-            if too_old or not self._selected(ref, roots):
+        for ref in known:
+            if not self._selected(ref, roots):
                 changes.append(DiscoveredFile(
                     name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED,
                 ))
         known = {
             ref: previous for ref, previous in known.items()
             if self._selected(ref, roots)
-            and (previous.source_modified_at is None or previous.source_modified_at >= int(retention_cutoff.timestamp()))
         }
         skipped: Counter[str] = Counter(current.get("webex_skipped") or {}) if resuming_window else Counter()
         pending_events = dict(current.get("webex_pending_events") or {})
@@ -736,10 +743,12 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             )
             transcript_ref_set = set(transcript_refs)
             previous_recheck = current.get("webex_transcript_recheck_after")
+            due = _date(current.get("webex_transcript_recheck_due"))
+            recheck_due = isinstance(previous_recheck, str) or due is None or due <= int(now.timestamp())
             recheck_start = bisect_right(transcript_refs, previous_recheck) if isinstance(previous_recheck, str) else 0
             if recheck_start == len(transcript_refs):
                 recheck_start = 0
-            recheck_refs = set(transcript_refs[recheck_start:recheck_start + MAX_TRANSCRIPT_RECHECKS])
+            recheck_refs = set(transcript_refs[recheck_start:recheck_start + MAX_TRANSCRIPT_RECHECKS]) if recheck_due else set()
             transcript_ids: dict[str, set[str] | None] = {}
             meeting_hosts: dict[str, list[str]] = {}
 
@@ -815,10 +824,12 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                         name=ref.rsplit("/", 1)[-1], reference=ref,
                         permissions=permissions, change_kind=ChangeKind.PERMISSIONS_CHANGED,
                     ))
-            if recheck_start + MAX_TRANSCRIPT_RECHECKS < len(transcript_refs):
-                current["webex_transcript_recheck_after"] = transcript_refs[recheck_start + MAX_TRANSCRIPT_RECHECKS - 1]
-            else:
-                current.pop("webex_transcript_recheck_after", None)
+            if recheck_due:
+                if recheck_start + MAX_TRANSCRIPT_RECHECKS < len(transcript_refs):
+                    current["webex_transcript_recheck_after"] = transcript_refs[recheck_start + MAX_TRANSCRIPT_RECHECKS - 1]
+                else:
+                    current.pop("webex_transcript_recheck_after", None)
+                    current["webex_transcript_recheck_due"] = (now + timedelta(days=1)).isoformat()
 
         if deleted_message_prefixes:
             changes = [
