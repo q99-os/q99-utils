@@ -1,4 +1,5 @@
 import hashlib
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
@@ -138,7 +139,7 @@ async def test_previously_indexed_direct_message_is_removed_on_next_sync():
 
 
 @pytest.mark.asyncio
-async def test_deselected_and_older_webex_content_is_removed():
+async def test_deselected_content_is_removed_but_old_selected_content_is_retained():
     now = datetime.now(timezone.utc)
     known = {
         "room/old/message/one/attachment/file": IndexedFile(int((now - timedelta(days=91)).timestamp()), None, []),
@@ -148,11 +149,14 @@ async def test_deselected_and_older_webex_content_is_removed():
     item.get_credentials.return_value.root_folders = ["room/old"]
     client = AsyncMock()
     client._request.return_value = page([])
+    client._json.return_value = {"type": "group"}
     item.client = AsyncMock(return_value=client)
 
     changes, _ = await item.files_discovery()
 
-    assert {change.reference for change in changes if change.change_kind == "removed"} == set(known)
+    assert {change.reference for change in changes if change.change_kind == "removed"} == {
+        "room/other/message/two/attachment/file",
+    }
 
 
 @pytest.mark.asyncio
@@ -608,6 +612,24 @@ async def test_transcript_is_host_only_and_noise_is_cleaned():
 
 
 @pytest.mark.asyncio
+async def test_transcript_event_does_not_reset_quantos_readers():
+    text = b"Alice: We approved the inspection plan. Bob: I will send the report tomorrow."
+    ref = "meeting/meeting1/transcript/t1"
+    previous = IndexedFile(None, hashlib.sha256(text).hexdigest(), [
+        "email:host@example.com", "quantos:user:7", "quantos:group_id:246",
+    ])
+    item = integration({ref: previous})
+    client = AsyncMock()
+    client.download.return_value = text
+
+    found = await item._created_transcript({"data": {
+        "id": "t1", "meetingId": "meeting1", "hostEmail": "host@example.com",
+    }}, client, {ref: previous}, Counter())
+
+    assert found is None
+
+
+@pytest.mark.asyncio
 async def test_transcript_without_event_host_reads_meeting_host_or_skips():
     item = integration()
     client = AsyncMock()
@@ -631,12 +653,27 @@ async def test_transcript_without_event_host_reads_meeting_host_or_skips():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("available,missing_meeting,expected_kind", [
-    (False, False, "removed"), (True, False, "permissions_changed"),
-    (True, True, "permissions_changed"),
-])
-async def test_known_transcript_rechecks_availability_and_host(
-    monkeypatch, available, missing_meeting, expected_kind,
+async def test_duplicate_created_events_download_one_transcript_once():
+    item = integration()
+    event = {
+        "resource": "meetingTranscripts", "type": "created",
+        "data": {"id": "t1", "meetingId": "meeting1", "hostEmail": "host@example.com"},
+    }
+    client = AsyncMock()
+    client._request.return_value = page([event, event])
+    client.download.return_value = b"Alice: We approved the inspection plan. Bob: I will send the report tomorrow."
+    attach_client(item, client)
+
+    found, _ = await item.files_discovery()
+
+    assert len(found) == 1
+    client.download.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_meeting", [False, True])
+async def test_known_transcript_refreshes_host_without_relying_on_personal_list(
+    monkeypatch, missing_meeting,
 ):
     ref = "meeting/meeting1/transcript/t1"
     transcript = b"The team agreed to review the customer migration plan next week."
@@ -649,15 +686,10 @@ async def test_known_transcript_rechecks_availability_and_host(
         calls.append(request.url.path)
         if request.url.path == "/v1/events":
             return page([])
-        if request.url.path == "/v1/meetingTranscripts":
-            assert request.url.params["meetingId"] == "meeting1"
-            return page([{"id": "t1"}] if available else [])
         if request.url.path == "/v1/admin/meetings/meeting1":
             if missing_meeting:
                 return httpx.Response(404)
             return httpx.Response(200, json={"hostEmail": "new@example.com"})
-        if request.url.path == "/v1/meetingTranscripts/t1/download":
-            return httpx.Response(200, content=transcript)
         raise AssertionError(f"Unexpected Webex request: {request.url}")
 
     monkeypatch.setattr(
@@ -671,16 +703,16 @@ async def test_known_transcript_rechecks_availability_and_host(
 
     found, _ = await item.files_discovery()
 
-    assert [file.change_kind for file in found] == [expected_kind]
-    if available:
-        expected = [UNMAPPED] if missing_meeting else [PermissionTokens.email("new@example.com")]
-        assert found[0].permissions == expected
-    assert calls.count("/v1/meetingTranscripts") == 1
-    assert ("/v1/admin/meetings/meeting1" in calls) is available
+    assert [file.change_kind for file in found] == ["permissions_changed"]
+    expected = [UNMAPPED] if missing_meeting else [PermissionTokens.email("new@example.com")]
+    assert found[0].permissions == expected
+    assert calls.count("/v1/meetingTranscripts") == 0
+    assert "/v1/admin/meetings/meeting1" in calls
+    assert "/v1/meetingTranscripts/t1/download" not in calls
 
 
 @pytest.mark.asyncio
-async def test_transcript_page_failure_cannot_remove_a_known_transcript(monkeypatch):
+async def test_missing_transcript_in_personal_list_cannot_remove_a_known_transcript(monkeypatch):
     ref = "meeting/meeting1/transcript/t2"
     item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
     real_client = httpx.AsyncClient
@@ -688,10 +720,8 @@ async def test_transcript_page_failure_cannot_remove_a_known_transcript(monkeypa
     def respond(request):
         if request.url.path == "/v1/events":
             return page([])
-        if request.url.path == "/v1/meetingTranscripts" and "after" not in request.url.params:
-            return page([{"id": "t1"}], "https://webexapis.com/v1/meetingTranscripts?after=page2")
-        if request.url.path == "/v1/meetingTranscripts" and request.url.params.get("after") == "page2":
-            return httpx.Response(404)
+        if request.url.path == "/v1/admin/meetings/meeting1":
+            return httpx.Response(200, json={"hostEmail": "host@example.com"})
         raise AssertionError(f"Unexpected Webex request: {request.url}")
 
     monkeypatch.setattr(
@@ -703,12 +733,12 @@ async def test_transcript_page_failure_cannot_remove_a_known_transcript(monkeypa
         api_key="company-token", refresh_token="refresh", client_id="app", client_secret="secret",
     )))
 
-    with pytest.raises(ResourceNotFound):
-        await item.files_discovery()
+    found, _ = await item.files_discovery()
+    assert found == []
 
 
 @pytest.mark.asyncio
-async def test_known_transcript_text_edit_is_rediscovered():
+async def test_known_transcript_is_not_downloaded_again_without_an_update_signal():
     old_text = b"We agreed to release the report on Monday after the final review."
     new_text = b"We agreed to release the report on Tuesday after the final review."
     ref = "meeting/meeting1/transcript/t1"
@@ -726,10 +756,8 @@ async def test_known_transcript_text_edit_is_rediscovered():
 
     found, _ = await item.files_discovery()
 
-    assert len(found) == 1
-    assert found[0].change_kind == "updated"
-    assert found[0].content_hash == hashlib.sha256(new_text).hexdigest()
-    assert found[0].permissions == [host]
+    assert found == []
+    client.download.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -750,8 +778,7 @@ async def test_known_reconciliation_waits_until_event_pages_finish():
 
 
 @pytest.mark.asyncio
-async def test_transcript_text_rechecks_rotate_in_bounded_batches(monkeypatch):
-    monkeypatch.setattr("q99_utils.integrations.sources.webex_archive.MAX_TRANSCRIPT_RECHECKS", 1)
+async def test_unchanged_transcripts_are_not_redownloaded_on_later_syncs():
     transcript = b"The team agreed to review the customer migration plan next week."
     digest = hashlib.sha256(transcript).hexdigest()
     refs = [f"meeting/meeting1/transcript/t{number}" for number in (1, 2)]
@@ -769,18 +796,18 @@ async def test_transcript_text_rechecks_rotate_in_bounded_batches(monkeypatch):
 
     first, cursor = await item.files_discovery()
     assert first == []
-    assert cursor["webex_transcript_recheck_after"] == refs[0]
-    assert client.download.await_count == 1
+    assert "webex_transcript_recheck_after" not in cursor
+    client.download.assert_not_awaited()
 
     item.load_sync_cursors.return_value = cursor
     second, cursor = await item.files_discovery()
     assert second == []
     assert "webex_transcript_recheck_after" not in cursor
-    assert client.download.await_count == 2
+    client.download.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_transcript_recheck_denied_keeps_the_previous_access_state(monkeypatch):
+async def test_transcript_host_lookup_denied_hides_indexed_content(monkeypatch):
     ref = "meeting/meeting1/transcript/t1"
     item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
     real_client = httpx.AsyncClient
@@ -788,7 +815,7 @@ async def test_transcript_recheck_denied_keeps_the_previous_access_state(monkeyp
     def respond(request):
         if request.url.path == "/v1/events":
             return page([])
-        if request.url.path == "/v1/meetingTranscripts":
+        if request.url.path == "/v1/admin/meetings/meeting1":
             return httpx.Response(403)
         raise AssertionError(f"Unexpected Webex request: {request.url}")
 
@@ -801,8 +828,9 @@ async def test_transcript_recheck_denied_keeps_the_previous_access_state(monkeyp
         api_key="company-token", refresh_token="refresh", client_id="app", client_secret="secret",
     )))
 
-    with pytest.raises(AccessDenied):
-        await item.files_discovery()
+    found, _ = await item.files_discovery()
+    assert [file.change_kind for file in found] == ["permissions_changed"]
+    assert found[0].permissions == [UNMAPPED]
 
 
 @pytest.mark.asyncio
@@ -817,6 +845,48 @@ async def test_paginated_window_keeps_next_link_for_later_run():
     _, cursor = await item.files_discovery(max_event_pages=2)
     assert cursor["webex_events_next"] == "https://webexapis.com/v1/events?after=page3"
     assert cursor["webex_events_to"]
+
+
+@pytest.mark.asyncio
+async def test_large_first_load_resumes_past_page_twenty():
+    item = integration()
+    client = AsyncMock()
+    first_pages = []
+
+    async def request(path, *, absolute_url=None, params=None):
+        if absolute_url:
+            number = int(absolute_url.rsplit("page=", 1)[1])
+        else:
+            number = 1
+            first_pages.append((params["resource"], params["type"]))
+        next_url = f"https://webexapis.com/v1/events?page={number + 1}" if number < 60 else None
+        return page([], next_url)
+
+    client._request.side_effect = request
+    item.client = AsyncMock(return_value=client)
+    cursor = {}
+    for expected_next in (21, 41):
+        item.load_sync_cursors.return_value = cursor
+        _, cursor = await item.files_discovery(max_event_pages=20)
+        assert cursor["webex_events_next"].endswith(f"page={expected_next}")
+    item.load_sync_cursors.return_value = cursor
+    _, cursor = await item.files_discovery(max_event_pages=20)
+    assert "webex_events_next" not in cursor
+    assert cursor["webex_events_stream"] == 1
+    assert first_pages == [("messages", "deleted")]
+
+
+@pytest.mark.asyncio
+async def test_no_webex_selection_does_not_scan_the_provider():
+    item = integration()
+    item.get_credentials.return_value.root_folders = []
+    item.client = AsyncMock()
+
+    changes, cursor = await item.files_discovery()
+
+    assert changes == []
+    assert cursor == {}
+    item.client.assert_not_awaited()
 
 
 @pytest.mark.asyncio
