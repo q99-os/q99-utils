@@ -9,7 +9,7 @@ import asyncio
 import logging
 import subprocess
 import sys
-from unittest.mock import AsyncMock, create_autospec
+from unittest.mock import AsyncMock, NonCallableMagicMock, create_autospec
 
 import pytest
 from mqt.core import qdmi
@@ -19,26 +19,7 @@ from q99_utils.integrations.core.exceptions import IntegrationError, ResourceNot
 from q99_utils.integrations.core.qpu import JobRef, JobStatus, QPUIntegration
 from q99_utils.integrations.core.registry import get_integration_class
 from q99_utils.integrations.sources.qdmi import QDMIIntegration
-
-SIMULATOR = "mqt.ddsim.default"
-# Describes an IQM chip, but can't run jobs.
-CHIP_ONLY = "mqt.sc.iqm.garnet"
-
-BELL = """OPENQASM 3.0;
-include "stdgates.inc";
-qubit[2] q;
-bit[2] c;
-h q[0];
-cx q[0], q[1];
-c = measure q;
-"""
-
-# Big enough that DDSIM is still on it when the test cancels it.
-SLOW = (
-    'OPENQASM 3.0; include "stdgates.inc"; qubit[24] q; bit[24] c; '
-    + " ".join(f"h q[{i}];" for i in range(24)) * 30
-    + " c = measure q;"
-)
+from tests.integrations.sources.quantum_programs import BELL, CHIP_ONLY, MALFORMED, SIMULATOR, SLOW, flip_only
 
 
 # For the cases DDSIM can't create, the tests use stand-ins for MQT's jobs and
@@ -50,16 +31,17 @@ SLOW = (
 #
 # They're built with autospec from MQT's own classes, so they only have the
 # methods the real ones have: a misspelled or removed method fails the test.
+# Their type is the mock's own, so a test can set what each call does.
 # MQT's methods are compiled, so the arguments they get aren't checked.
 
 
-def stand_in_mqt_job(job_id: str = "42") -> qdmi.Job:
+def stand_in_mqt_job(job_id: str = "42") -> NonCallableMagicMock:
     mqt_job = create_autospec(qdmi.Job, instance=True)
     mqt_job.id = job_id
     return mqt_job
 
 
-def stand_in_device_that_hands_out(mqt_job: qdmi.Job) -> qdmi.Device:
+def stand_in_device_that_hands_out(mqt_job: NonCallableMagicMock) -> NonCallableMagicMock:
     """Takes every OpenQASM 3 job and hands back ``mqt_job``."""
     device = create_autospec(qdmi.Device, instance=True)
     device.supported_program_formats.return_value = [qdmi.ProgramFormat.QASM3]
@@ -85,12 +67,20 @@ def qpu():
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock())
 
 
+@pytest.fixture
+async def unfinished_job(qpu):
+    """A job the simulator hasn't finished. Cancelled when the test ends, so it can't keep DDSIM busy."""
+    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
+    yield job
+    await qpu.cancel(job)
+
+
 def qpu_with(devices: dict[str, qdmi.Device]) -> QDMIIntegration:
     """An integration whose installed devices are the ones given, instead of MQT's."""
     return QDMIIntegration(source=SourceEnum.qdmi, um_sdk=AsyncMock(), driver=StubDriver(devices))
 
 
-async def submit_to_a_stand_in_device(mqt_job: qdmi.Job) -> tuple[QDMIIntegration, JobRef]:
+async def submit_to_a_stand_in_device(mqt_job: NonCallableMagicMock) -> tuple[QDMIIntegration, JobRef]:
     """Submits a job to a stand-in device that hands back ``mqt_job``. Returns the integration and the JobRef."""
     qpu = qpu_with({"stand.in.device": stand_in_device_that_hands_out(mqt_job)})
     job = await qpu.submit("stand.in.device", BELL, shots=10)
@@ -145,26 +135,36 @@ async def test_a_bell_circuit_runs_on_the_simulator(qpu):
     assert sum(result.counts.values()) == 1000
 
 
+@pytest.mark.parametrize(("flipped_qubit", "only_outcome"), [(0, "01"), (1, "10")])
+async def test_results_use_qiskits_bit_order_where_the_rightmost_bit_is_qubit_0(qpu, flipped_qubit, only_outcome):
+    # Braket and Cirq use the opposite order; their results are turned around
+    # before they reach the host (SCRUM-858).
+    job = await qpu.submit(SIMULATOR, flip_only(flipped_qubit), shots=100)
+    await wait_until(qpu, job, JobStatus.DONE)
+
+    result = await qpu.get_result(job)
+
+    assert result.counts == {only_outcome: 100}
+
+
 async def test_a_malformed_program_is_accepted_and_ends_failed(qpu):
-    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    job = await qpu.submit(SIMULATOR, MALFORMED, shots=10)
 
     await wait_until(qpu, job, JobStatus.FAILED)
 
 
 async def test_the_result_of_a_failed_job_says_it_failed(qpu):
-    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    job = await qpu.submit(SIMULATOR, MALFORMED, shots=10)
     await wait_until(qpu, job, JobStatus.FAILED)
 
     with pytest.raises(IntegrationError, match=f"{name_of(job)} failed"):
         await qpu.get_result(job)
 
 
-async def test_a_cancelled_job_ends_cancelled(qpu):
-    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
+async def test_a_cancelled_job_ends_cancelled(qpu, unfinished_job):
+    await qpu.cancel(unfinished_job)
 
-    await qpu.cancel(job)
-
-    assert await qpu.get_status(job) is JobStatus.CANCELED
+    assert await qpu.get_status(unfinished_job) is JobStatus.CANCELED
 
 
 async def test_cancelling_a_finished_job_leaves_it_finished(qpu):
@@ -177,7 +177,7 @@ async def test_cancelling_a_finished_job_leaves_it_finished(qpu):
 
 
 async def test_cancelling_a_failed_job_leaves_it_failed(qpu):
-    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    job = await qpu.submit(SIMULATOR, MALFORMED, shots=10)
     await wait_until(qpu, job, JobStatus.FAILED)
 
     await qpu.cancel(job)
@@ -185,21 +185,16 @@ async def test_cancelling_a_failed_job_leaves_it_failed(qpu):
     assert await qpu.get_status(job) is JobStatus.FAILED
 
 
-async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu):
-    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
-    await qpu.cancel(job)
+async def test_the_result_of_a_cancelled_job_says_it_was_cancelled(qpu, unfinished_job):
+    await qpu.cancel(unfinished_job)
 
-    with pytest.raises(IntegrationError, match=f"{name_of(job)} was cancelled"):
-        await qpu.get_result(job)
+    with pytest.raises(IntegrationError, match=f"{name_of(unfinished_job)} was cancelled"):
+        await qpu.get_result(unfinished_job)
 
 
-async def test_the_result_of_a_job_that_is_not_done_says_so(qpu):
-    job = await qpu.submit(SIMULATOR, SLOW, shots=1000)
-
-    with pytest.raises(IntegrationError, match=f"{name_of(job)} is not done yet"):
-        await qpu.get_result(job)
-
-    await qpu.cancel(job)
+async def test_the_result_of_a_job_that_is_not_done_says_so(qpu, unfinished_job):
+    with pytest.raises(IntegrationError, match=f"{name_of(unfinished_job)} is not done yet"):
+        await qpu.get_result(unfinished_job)
 
 
 async def test_a_job_without_shots_is_refused_before_it_reaches_the_device():
@@ -262,7 +257,7 @@ async def test_submitting_to_a_device_that_only_describes_a_chip_says_it_cannot_
 @pytest.mark.parametrize(
     "refusal",
     [
-        RuntimeError("Setting programs"),
+        RuntimeError("Creating job: Permission denied."),
         ValueError("Submitting job: Invalid argument."),
         IndexError("Submitting job: Out of range."),
     ],
@@ -276,6 +271,17 @@ async def test_every_kind_of_refusal_mqt_raises_is_an_integration_error(refusal)
 
     with pytest.raises(IntegrationError, match="refusing.device"):
         await qpu.submit("refusing.device", BELL, shots=10)
+
+
+async def test_submitting_to_a_device_that_cannot_say_what_it_runs_is_an_integration_error():
+    # Before sending the job we ask the device which formats it takes, and
+    # that question can time out too. DDSIM always answers.
+    device = stand_in_device_that_hands_out(stand_in_mqt_job())
+    device.supported_program_formats.side_effect = RuntimeError("Querying device property: Timeout.")
+    qpu = qpu_with({"silent.device": device})
+
+    with pytest.raises(IntegrationError, match="QDMI device 'silent.device' could not be described: .*Timeout"):
+        await qpu.submit("silent.device", BELL, shots=10)
 
 
 @pytest.mark.parametrize(
@@ -370,15 +376,13 @@ async def test_checking_a_status_logs_nothing(qpu, caplog):
     assert our_log_lines(caplog) == []
 
 
-async def test_cancelling_a_job_is_logged(qpu, caplog):
-    job = await qpu.submit(SIMULATOR, SLOW, shots=10)
-
+async def test_cancelling_a_job_is_logged(qpu, unfinished_job, caplog):
     with caplog.at_level(logging.INFO, logger="q99_utils"):
-        await qpu.cancel(job)
+        await qpu.cancel(unfinished_job)
 
     [line] = our_log_lines(caplog)
     assert line.levelno == logging.INFO
-    assert job.vendor_job_id in line.getMessage()
+    assert unfinished_job.vendor_job_id in line.getMessage()
     assert SIMULATOR in line.getMessage()
 
 
@@ -398,7 +402,7 @@ async def test_cancelling_a_job_that_has_ended_is_logged_with_how_it_ended(qpu, 
 
 async def test_a_failed_job_is_logged_as_a_warning_when_its_status_is_checked(qpu, caplog):
     # A job that fails is a problem someone may need to look into, not routine.
-    job = await qpu.submit(SIMULATOR, "this is not OpenQASM", shots=10)
+    job = await qpu.submit(SIMULATOR, MALFORMED, shots=10)
     await wait_until(qpu, job, JobStatus.FAILED)
     caplog.clear()
 

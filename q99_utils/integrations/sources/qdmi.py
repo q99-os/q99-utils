@@ -7,7 +7,8 @@ worker thread to keep the event loop free.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from typing import Protocol
 
 from mqt.core import qdmi
@@ -62,8 +63,9 @@ class QDMIIntegration(QPUIntegration):
         """``driver`` lists and opens the devices. Tests pass a stub only for cases MQT can't create.
 
         The default, MQT's ``builtin_driver``, opens only the device asked for.
-        MQT also has ``qdmi.open_device``, but that one starts every installed
-        device, and the Braket device then waits a long time looking for AWS
+        MQT's other way in, ``qdmi.Session`` (``qdmi.open_device`` before 4.3),
+        sets up the whole driver at once. On 4.2.1 that started every installed
+        device, and the Braket device then waited a long time looking for AWS
         credentials.
         """
         super().__init__(source=source, um_sdk=um_sdk, context=context)
@@ -95,8 +97,7 @@ class QDMIIntegration(QPUIntegration):
     # MQT's handle for the same job, which we keep in memory.
 
     async def get_status(self, job: JobRef) -> JobStatus:
-        mqt_job = self._jobs.find(job)
-        status = await _call_mqt_translating_errors(job, mqt_job.check, "could not be checked")
+        status = await _status_of(job, self._jobs.find(job))
         if status == qdmi.Job.Status.FAILED:
             logger.warning("Job %s on %s failed", job.vendor_job_id, job.device_id)
         return JobStatus(status.name)
@@ -106,9 +107,9 @@ class QDMIIntegration(QPUIntegration):
         mqt_job = self._jobs.find(job)
         # We check the status first, because MQT's error for a job without
         # counts doesn't say why it has none.
-        status = await _call_mqt_translating_errors(job, mqt_job.check, "could not be checked")
+        status = await _status_of(job, mqt_job)
         if status != qdmi.Job.Status.DONE:
-            raise IntegrationError(f"{_name(job)} {_why_there_is_no_result(status)}: it has no result.")
+            raise IntegrationError(f"{_job_name(job)} {_why_there_is_no_result(status)}: it has no result.")
 
         counts = await _call_mqt_translating_errors(
             job, mqt_job.get_counts, "is done, but its result could not be read"
@@ -124,18 +125,23 @@ class QDMIIntegration(QPUIntegration):
         except _MQT_ERRORS as refusal:
             # MQT refuses to cancel a job that has already ended. The job may
             # have ended only a moment ago, so we ask how it is only now.
-            status = await _call_mqt_translating_errors(job, mqt_job.check, "could not be checked")
+            status = await _status_of(job, mqt_job)
             if status in _ENDED:
                 logger.info("Job %s on %s had already ended %s", job.vendor_job_id, job.device_id, status.name)
                 return
-            raise IntegrationError(f"{_name(job)} could not be cancelled: {refusal}") from refusal
+            raise IntegrationError(f"{_job_name(job)} could not be cancelled: {refusal}") from refusal
 
         logger.info("Cancelled job %s on %s", job.vendor_job_id, job.device_id)
 
 
-def _name(job: JobRef) -> str:
+def _job_name(job: JobRef) -> str:
     """How errors name a job, for example "Job 42 on mqt.ddsim.default"."""
     return f"Job {job.vendor_job_id} on {job.device_id}"
+
+
+def _device_name(device_id: str) -> str:
+    """How errors name a device, for example "QDMI device 'mqt.ddsim.default'"."""
+    return f"QDMI device {device_id!r}"
 
 
 def _why_there_is_no_result(status: qdmi.Job.Status) -> str:
@@ -146,16 +152,32 @@ def _why_there_is_no_result(status: qdmi.Job.Status) -> str:
     return "is not done yet"
 
 
+async def _status_of(job: JobRef, mqt_job: qdmi.Job) -> qdmi.Job.Status:
+    return await _call_mqt_translating_errors(job, mqt_job.check, "could not be checked")
+
+
+@contextmanager
+def _mqt_errors_reported_as(what_failed: str) -> Generator[None]:
+    """Turns an error MQT raises inside the block into an ``IntegrationError``.
+
+    The message says what failed and keeps MQT's reason, for example
+    "QDMI device 'x' could not be described: Querying device property: Timeout.".
+    Every call to MQT goes through here, so MQT's errors never reach the host.
+    """
+    try:
+        yield
+    except _MQT_ERRORS as error:
+        raise IntegrationError(f"{what_failed}: {error}") from error
+
+
 async def _call_mqt_translating_errors[Answer](job: JobRef, call: Callable[[], Answer], failure: str) -> Answer:
     """Runs a blocking MQT call about a job in a worker thread.
 
     If MQT raises, the host gets an ``IntegrationError`` instead, for example
     "Job 42 on mqt.ddsim.default could not be checked: Timeout.".
     """
-    try:
+    with _mqt_errors_reported_as(f"{_job_name(job)} {failure}"):
         return await asyncio.to_thread(call)
-    except _MQT_ERRORS as error:
-        raise IntegrationError(f"{_name(job)} {failure}: {error}") from error
 
 
 class InstalledDevices:
@@ -169,15 +191,16 @@ class InstalledDevices:
 
     def describe(self, device_id: str) -> DeviceInfo:
         device = self._open(device_id)
-        return DeviceInfo(
-            id=device_id,
-            name=device.name(),
-            num_qubits=device.qubits_num(),
-            runnable=_can_run_jobs(device),
-        )
+        with _mqt_errors_reported_as(f"{_device_name(device_id)} could not be described"):
+            return DeviceInfo(
+                id=device_id,
+                name=device.name(),
+                num_qubits=device.qubits_num(),
+                runnable=_can_run_jobs(device),
+            )
 
     def describe_all(self) -> list[DeviceInfo]:
-        """Opens every installed device, one at a time. One that won't open is left out."""
+        """Opens every installed device, one at a time. One that won't open or can't be described is left out."""
         devices = []
         for device_id in self._driver.registered_device_ids():
             try:
@@ -189,23 +212,22 @@ class InstalledDevices:
 
     def submit(self, device_id: str, program: str, shots: int) -> qdmi.Job:
         device = self._open(device_id)
-        # We check this first, because MQT would refuse with just "Setting programs".
-        if not _can_run_jobs(device):
-            raise IntegrationError(f"QDMI device {device_id!r} only describes a chip: it can't run jobs.")
-        try:
+        # We check this first, because MQT's refusal doesn't say why
+        # ("Creating job: Permission denied." on 4.3).
+        with _mqt_errors_reported_as(f"{_device_name(device_id)} could not be described"):
+            runnable = _can_run_jobs(device)
+        if not runnable:
+            raise IntegrationError(f"{_device_name(device_id)} only describes a chip: it can't run jobs.")
+        with _mqt_errors_reported_as(f"{_device_name(device_id)} did not accept the job"):
             return device.submit_job(program, qdmi.ProgramFormat.QASM3, shots)
-        except _MQT_ERRORS as error:
-            raise IntegrationError(f"QDMI device {device_id!r} did not accept the job: {error}") from error
 
     def _open(self, device_id: str) -> QDMIDevice:
         """``ResourceNotFound`` if the device isn't installed, ``IntegrationError`` if it won't open."""
         # We check the installed list first, so we never have to read MQT's error text.
         if device_id not in self._driver.registered_device_ids():
-            raise ResourceNotFound(f"No QDMI device {device_id!r}.")
-        try:
+            raise ResourceNotFound(f"No {_device_name(device_id)}.")
+        with _mqt_errors_reported_as(f"{_device_name(device_id)} could not be opened"):
             return self._driver.open_device(device_id)
-        except _MQT_ERRORS as error:
-            raise IntegrationError(f"QDMI device {device_id!r} could not be opened: {error}") from error
 
 
 def _can_run_jobs(device: QDMIDevice) -> bool:
