@@ -126,7 +126,7 @@ class WebexClient:
         host, path = parsed.netloc, parsed.path
         if host in {"webexapis.com", "integration.webexapis.com"} and path.startswith("/v1/contents/"):
             return "content"
-        if host == "webexapis.com" and path in {"/v1/events", "/v1/memberships", "/v1/rooms", "/v1/meetingTranscripts"}:
+        if host == "webexapis.com" and path in {"/v1/events", "/v1/memberships", "/v1/rooms", "/v1/meetingTranscripts", "/v1/admin/meetingTranscripts"}:
             return "page"
         if host == "webexapis.com" and path.startswith("/v1/meetingTranscripts/") and path.endswith("/download"):
             return "transcript"

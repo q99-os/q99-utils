@@ -11,7 +11,7 @@ from q99_utils.integrations.core import IntegrationContext
 from q99_utils.integrations.discovery import ChangeKind
 from q99_utils.integrations.core.exceptions import AccessDenied, IntegrationError, ResourceNotFound
 from q99_utils.integrations.ports.files import IndexedFile
-from q99_utils.integrations.sources.webex_archive import WebexArchiveIntegration, UNMAPPED
+from q99_utils.integrations.sources.webex_archive import WebexArchiveIntegration, UNMAPPED, _date
 from q99_utils.integrations.sources.webex_client import WebexClient, WebexContentTooLarge, WebexContentUnscannable
 from q99_utils.models import OnboardingData, PermissionTokens
 
@@ -73,6 +73,8 @@ async def test_archive_tree_groups_recent_spaces_and_meetings():
     client = AsyncMock()
 
     async def request(path, *, params=None, absolute_url=None):
+        if path == "/meetingTranscripts":
+            return page([])
         if params["resource"] == "messages":
             return page([{
                 "resource": "messages", "type": "created",
@@ -99,6 +101,76 @@ async def test_archive_tree_groups_recent_spaces_and_meetings():
     assert [(space.path, space.name) for space in spaces] == [("room/space-1", "Operations")]
     assert [(meeting.path, meeting.name) for meeting in meetings] == [
         ("meeting/meeting-1", "Weekly review · 2026-12-20 · host@example.com"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_transcript_catalog_discovers_meeting_without_compliance_event():
+    item = integration()
+    client = AsyncMock()
+    started = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    transcript = {
+        "id": "transcript-1", "meetingId": "meeting-1", "siteUrl": "example.webex.com",
+        "startTime": started, "status": "available", "meetingTopic": "Weekly review",
+    }
+    requested_windows = []
+
+    async def request(path, *, params=None, absolute_url=None):
+        if path == "/events":
+            return page([])
+        if path == "/meetingTranscripts":
+            return page([transcript])
+        if path == "/admin/meetingTranscripts":
+            requested_windows.append(params)
+            return page([transcript])
+        raise AssertionError(f"Unexpected Webex request: {path or absolute_url}")
+
+    client._request.side_effect = request
+    client._json.return_value = {
+        "hostEmail": "host@example.com", "title": "Weekly review", "start": started,
+    }
+    client.download.return_value = b"The team agreed to review the customer migration plan next week."
+    item.client = AsyncMock(return_value=client)
+
+    meetings, _ = await item.list_tree("meeting")
+    changes, _ = await item.files_discovery()
+
+    assert [node.path for node in meetings] == ["meeting/meeting-1"]
+    assert [(change.reference, change.permissions) for change in changes] == [
+        ("meeting/meeting-1/transcript/transcript-1", [PermissionTokens.email("host@example.com")]),
+    ]
+    assert requested_windows
+    assert all(window["siteUrl"] == "example.webex.com" for window in requested_windows)
+    assert all((_date(window["to"]) - _date(window["from"])) <= 30 * 86400
+               for window in requested_windows)
+
+
+@pytest.mark.asyncio
+async def test_configured_site_discovers_other_hosts_transcripts():
+    item = integration()
+    client = AsyncMock()
+    client.credentials.site_name = "example.webex.com"
+    started = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    async def request(path, *, params=None, absolute_url=None):
+        if path == "/meetingTranscripts":
+            return page([])  # The Compliance Officer did not host this meeting.
+        if path == "/admin/meetingTranscripts":
+            assert params["siteUrl"] == "example.webex.com"
+            return page([{
+                "id": "transcript-2", "meetingId": "meeting-2", "startTime": started,
+                "status": "available",
+            }])
+        raise AssertionError(path or absolute_url)
+
+    client._request.side_effect = request
+    client._json.return_value = {"hostEmail": "other-host@example.com"}
+    client.download.return_value = b"The team agreed to review the customer migration plan next week."
+    item.client = AsyncMock(return_value=client)
+
+    catalog = await item._transcript_catalog(client, datetime.now(timezone.utc))
+    assert [(event["data"]["meetingId"], event["data"]["id"]) for event in catalog] == [
+        ("meeting-2", "transcript-2"),
     ]
 
 
@@ -297,6 +369,8 @@ async def test_discovery_reads_events_message_file_and_membership_over_http(monk
                     "resource": "messages", "type": "created", "created": "2026-11-20T10:00:00Z",
                     "data": {"id": "m1", "roomId": "r1", "files": [file_url]},
                 }])
+            return page([])
+        if request.url.path == "/v1/meetingTranscripts":
             return page([])
         if request.url.path == "/v1/messages/m1":
             return httpx.Response(200, json={"files": [file_url]})
@@ -934,6 +1008,8 @@ async def test_known_transcript_rechecks_availability_and_host(
         if request.url.path == "/v1/events":
             return page([])
         if request.url.path == "/v1/meetingTranscripts":
+            if "meetingId" not in request.url.params:
+                return page([])
             assert request.url.params["meetingId"] == "meeting1"
             return page([{"id": "t1"}] if available else [])
         if request.url.path == "/v1/admin/meetings/meeting1":
@@ -959,7 +1035,7 @@ async def test_known_transcript_rechecks_availability_and_host(
     if available:
         expected = [UNMAPPED] if missing_meeting else [PermissionTokens.email("new@example.com")]
         assert found[0].permissions == expected
-    assert calls.count("/v1/meetingTranscripts") == 1
+    assert calls.count("/v1/meetingTranscripts") == 2
     assert ("/v1/admin/meetings/meeting1" in calls) is available
 
 

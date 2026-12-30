@@ -35,6 +35,7 @@ MAX_EVENT_PAGES = 20
 MAX_ATTACHMENT_RECHECKS = 100
 MAX_TRANSCRIPT_RECHECKS = 100
 MAX_PENDING_EVENTS = 500
+MAX_CATALOG_PAGES = 100
 EVENT_STREAMS = (("messages", "deleted"), ("messages", "created"), ("meetingTranscripts", "created"))
 INITIAL_EVENT_LOOKBACK_DAYS = 90
 UNMAPPED = "webex_archive:unmapped"
@@ -56,6 +57,10 @@ def _date(value: str | None) -> int | None:
         return None
 
 
+def _webex_time(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _attachment_ref(room_id: str, message_id: str, url: str) -> str:
     return f"room/{quote(room_id, safe='')}/message/{quote(message_id, safe='')}/attachment/{quote(url, safe='')}"
 
@@ -70,6 +75,79 @@ def _unverified_content(ref: str) -> DiscoveredFile:
 
 @register(SourceEnum.webex_archive)
 class WebexArchiveIntegration(SourceIntegrationInterface):
+    async def _transcript_catalog(self, client: WebexClient, now: datetime) -> list[dict]:
+        """List recent organizational transcripts, including ones with no compliance event."""
+        configured = getattr(client.credentials, "site_name", None)
+        sites: set[str] = {
+            site.strip().lower().removeprefix("https://").rstrip("/")
+            for site in configured.split(",") if site.strip()
+        } if isinstance(configured, str) else set()
+        next_url = None
+        for _ in range(MAX_CATALOG_PAGES):
+            try:
+                response = await client._request(
+                    "" if next_url else "/meetingTranscripts", absolute_url=next_url,
+                    params=None if next_url else {"max": 100},
+                )
+            except AccessDenied:
+                # Some Compliance Officer grants cannot list the caller's own meetings.
+                # An explicitly configured site can still be queried organization-wide.
+                if sites:
+                    break
+                return []
+            items = response.json().get("items")
+            if not isinstance(items, list):
+                raise IntegrationError("Webex returned an invalid transcript catalog page.")
+            sites.update(item["siteUrl"] for item in items if isinstance(item, dict)
+                         and isinstance(item.get("siteUrl"), str) and item["siteUrl"])
+            next_url = (response.links.get("next") or {}).get("url")
+            if not next_url:
+                break
+        else:
+            raise IntegrationError("Webex transcript catalog exceeded the page limit.")
+
+        # Webex requires a site URL for a Compliance Officer and a window of at most 30 days.
+        # The caller's own transcript catalog supplies site URLs without extra OAuth scopes.
+        cutoff = now - timedelta(days=INITIAL_EVENT_LOOKBACK_DAYS)
+        found: dict[str, dict] = {}
+        for site in sorted(sites):
+            start = cutoff
+            while start < now:
+                end = min(start + timedelta(days=29), now)
+                next_url = None
+                for _ in range(MAX_CATALOG_PAGES):
+                    response = await client._request(
+                        "" if next_url else "/admin/meetingTranscripts",
+                        absolute_url=next_url,
+                        params=None if next_url else {
+                            "siteUrl": site, "from": _webex_time(start),
+                            "to": _webex_time(end), "max": 100,
+                        },
+                    )
+                    items = response.json().get("items")
+                    if not isinstance(items, list):
+                        raise IntegrationError("Webex returned an invalid organizational transcript page.")
+                    for item in items:
+                        if not isinstance(item, dict) or item.get("status") != "available":
+                            continue
+                        meeting_id, transcript_id = item.get("meetingId"), item.get("id")
+                        created = item.get("startTime")
+                        if not (isinstance(meeting_id, str) and isinstance(transcript_id, str)
+                                and isinstance(created, str) and (_date(created) or 0) >= int(cutoff.timestamp())):
+                            continue
+                        found[transcript_id] = {
+                            "resource": "meetingTranscripts", "type": "created", "created": created,
+                            "data": {"id": transcript_id, "meetingId": meeting_id,
+                                     "meetingTitle": item.get("meetingTopic")},
+                        }
+                    next_url = (response.links.get("next") or {}).get("url")
+                    if not next_url:
+                        break
+                else:
+                    raise IntegrationError("Webex organizational transcripts exceeded the page limit.")
+                start = end
+        return list(found.values())
+
     async def list_tree(self, path: str = "") -> tuple[list[ResourceNode], bool]:
         """Browse spaces and meetings seen in compliance events during the last 90 days."""
         if not path:
@@ -106,6 +184,11 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             next_url = (response.links.get("next") or {}).get("url")
             if not next_url:
                 break
+
+        if path == "meeting":
+            for event in await self._transcript_catalog(client, now):
+                data = event["data"]
+                seen[data["meetingId"]] = (data, event["created"])
 
         nodes = []
         for identifier, (data, created) in seen.items():
@@ -626,6 +709,18 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 stream_index += 1
 
         if stream_index == len(EVENT_STREAMS):
+            if self._selected("meeting", roots):
+                already_changed = {change.reference for change in changes}
+                for event in await self._transcript_catalog(client, now):
+                    data = event["data"]
+                    meeting_id, transcript_id = data["meetingId"], data["id"]
+                    ref = f"meeting/{quote(meeting_id, safe='')}/transcript/{quote(transcript_id, safe='')}"
+                    if ref in already_changed or not self._selected(ref, roots):
+                        continue
+                    transcript = await self._created_transcript(event, client, known, skipped)
+                    if transcript:
+                        changes.append(transcript)
+                        already_changed.add(ref)
             removed_refs = {change.reference for change in changes if change.change_kind == ChangeKind.REMOVED}
             updated_refs = {change.reference for change in changes if change.change_kind == ChangeKind.UPDATED}
             unverified_refs = {change.reference for change in changes if change.access_unverified}
