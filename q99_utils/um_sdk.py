@@ -99,13 +99,14 @@ class UserManagerSDK:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=f"User Manager unavailable: {exc}"
-            )# UM does not respond
+            )
 
         if response.is_error:
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=response.json(),
-            )
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = "User Manager answered without a readable error."
+            raise HTTPException(status_code=response.status_code, detail=detail)
         if response.status_code == status.HTTP_204_NO_CONTENT or not response.content:
             return None
 
@@ -194,7 +195,7 @@ class UserManagerSDK:
           ``"files:read"`` — UM adds the service namespace itself.
 
         Both arguments are optional; omitting both reduces to a plain
-        "is this token valid for an active user?" check (the legacy behavior).
+        "is this token valid for an active user?" check.
 
         Raises ``HTTPException(403)`` on policy failure, ``HTTPException(401)``
         on an invalid token. Returns the UM response body on success
@@ -388,10 +389,6 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/routines/runs/{run_id}/report/"
         return await self._request(method="POST", url=url, json=report)
 
-    async def fetch_idp_role(self, email: str):
-        url = f"{USER_MANAGER_URL}/v1/invitation/fetch-idp-role/"
-        return await self._request(method="POST", url=url, json={"email": email})
-    
     async def ping_credentials(self, service: str | None = None):
         ping_url = f"{USER_MANAGER_URL}/v1/credentials/ping/"
         params = {"service": service} if service else None
@@ -428,8 +425,6 @@ class UserManagerSDK:
             json={"action": action, "severity": severity, "description": description},
         )
 
-    # === Telemetry: Traces ===
-
     async def create_trace(self, trace: UMTrace):
         url = f"{USER_MANAGER_URL}/v1/traces/"
         return await self._request(method="POST", url=url, json=trace.model_dump(exclude_none=True))
@@ -445,8 +440,6 @@ class UserManagerSDK:
     async def get_trace(self, trace_id: str):
         url = f"{USER_MANAGER_URL}/v1/traces/{trace_id}/"
         return await self._request(method="GET", url=url)
-
-    # === Telemetry: Trace Groups ===
 
     async def create_trace_group(self, group: UMTraceGroup):
         url = f"{USER_MANAGER_URL}/v1/traces-groups/"
@@ -465,15 +458,13 @@ class UserManagerSDK:
 
     async def flush_trace_group(self, group: UMTraceGroup, traces: list[UMTrace] | None = None):
         """Upsert a trace group (by id) and bulk-insert its traces in one atomic call.
-        Used by the engine at flow end. Omit/empty `traces` for a group-only upsert."""
+        Omit/empty `traces` for a group-only upsert."""
         url = f"{USER_MANAGER_URL}/v1/traces-groups/flush/"
         payload = {
             "group": group.model_dump(exclude_none=True),
             "traces": [t.model_dump(exclude_none=True) for t in (traces or [])],
         }
         return await self._request(method="POST", url=url, json=payload)
-
-    # === Exports ===
 
     async def create_export(self, export: UMExport):
         url = f"{USER_MANAGER_URL}/v1/exports/"
@@ -497,8 +488,6 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/exports/mine/"
         params = {k: v for k, v in filters.items() if v is not None}
         return await self._request(method="GET", url=url, params=params)
-
-    # === Reports ===
 
     async def create_report(self, report: UMReport):
         """Create a report WITH its full section skeleton (atomic; ≥1 section required).
@@ -600,8 +589,6 @@ class UserManagerSDK:
         url = f"{USER_MANAGER_URL}/v1/report-versions/"
         params = {"report": report_id, **{k: v for k, v in filters.items() if v is not None}}
         return await self._request(method="GET", url=url, params=params)
-
-    # === Task Scheduling ===
 
     async def list_task_schedules(self):
         """List task definitions visible to the caller, with their current schedule

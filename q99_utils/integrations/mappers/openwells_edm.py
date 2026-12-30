@@ -243,7 +243,6 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
         return await self._driver.query(sql=self._compile(sql), params=())
 
     async def fetch_events(self, well_id: str) -> list[dict]:
-        """The well's events and their declared codes."""
         sql = "SELECT event_id, event_code FROM DM_EVENT WHERE well_id = ?"
         return await self._driver.query(sql=self._compile(sql), params=(well_id,))
 
@@ -492,13 +491,21 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
                 cac.approximate_weight,
                 cac.grade,
                 cac.connection_name,
-                cac.md_top,
-                cac.md_base
+                cac.md_top - CASE
+                    WHEN ca.md_assembly_top IS NULL AND ca.md_assembly_base IS NULL THEN COALESCE(ws.water_depth, 0)
+                    ELSE 0
+                END AS md_top,
+                cac.md_base - CASE
+                    WHEN ca.md_assembly_top IS NULL AND ca.md_assembly_base IS NULL THEN COALESCE(ws.water_depth, 0)
+                    ELSE 0
+                END AS md_base
             FROM CD_ASSEMBLY ca
             INNER JOIN CD_ASSEMBLY_COMP cac
                 ON cac.well_id = ca.well_id
                 AND cac.wellbore_id = ca.wellbore_id
                 AND cac.assembly_id = ca.assembly_id
+            LEFT JOIN CD_WELL_SOURCE ws
+                ON ws.well_id = ca.well_id
             WHERE
                 ca.well_id = ?
                 AND ca.string_type = 'Casing'
@@ -1246,7 +1253,15 @@ class OpenWellsEDMMapper(OpenWellsAgentMapper):
                 geo_offset_east,
                 geo_offset_north,
                 slot_ew,
-                slot_ns
+                slot_ns,
+                CASE
+                    WHEN well_id IN (SELECT well_id FROM DM_EVENT WHERE well_id IS NOT NULL) THEN 0
+                    WHEN well_id IN (
+                        SELECT well_id FROM CD_DEFINITIVE_SURVEY_HEADER
+                        WHERE phase IN ('PLAN', 'ACTUAL') AND well_id IS NOT NULL
+                    ) THEN 0
+                    ELSE 1
+                END AS is_prototype
             FROM CD_WELL_SOURCE
             WHERE COALESCE(
                 NULLIF(LTRIM(RTRIM(well_common_name)), ''),

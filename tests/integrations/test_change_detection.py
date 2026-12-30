@@ -1,8 +1,4 @@
-"""The change-classification policy shared by SharePoint and Google Drive.
-
-The last two cases pin the one term the two providers disagree on, which was
-invisible while the logic was copy-pasted into each of them.
-"""
+"""The change-classification policy shared by SharePoint and Google Drive."""
 
 from __future__ import annotations
 
@@ -108,7 +104,7 @@ def test_without_perm_change_wins_the_same_inputs_are_an_update():
     assert result == ChangeKind.UPDATED
 
 
-# ── identify_change: the same file seen under a different reference ──────────
+# identify_change: the same file seen under a different reference
 
 from q99_utils.integrations.core.change_detection import identify_change, references_by_file_id  # noqa: E402
 

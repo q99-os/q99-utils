@@ -49,6 +49,9 @@ class OpenWellsAgentMapper(ABC):
     async def fetch_casing(self, well_id: str) -> list[dict]: ...
 
     @abstractmethod
+    async def fetch_casing_strings(self, well_id: str) -> list[dict]: ...
+
+    @abstractmethod
     async def fetch_casing_runs(self, well_id: str) -> list[dict]: ...
 
     @abstractmethod
