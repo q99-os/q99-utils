@@ -1288,8 +1288,16 @@ async def test_existing_transcript_denied_during_event_replay_is_suspended():
 
 
 @pytest.mark.asyncio
-async def test_large_initial_event_window_resumes_all_pages_without_restarting():
+async def test_large_initial_event_window_resumes_all_pages_without_restarting(monkeypatch):
     item = integration()
+    class AdvancingClock(datetime):
+        current = datetime.now(timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr("q99_utils.integrations.sources.webex_archive.datetime", AdvancingClock)
     client = AsyncMock()
     state = {}
     seen = []
@@ -1314,6 +1322,7 @@ async def test_large_initial_event_window_resumes_all_pages_without_restarting()
     item.load_sync_cursors = AsyncMock(side_effect=lambda: dict(state))
     for _ in range(4):
         _, state = await item.files_discovery(max_event_pages=20)
+        AdvancingClock.current += timedelta(minutes=4)
 
     assert seen == list(range(60))
     assert len(set(windows)) == 1

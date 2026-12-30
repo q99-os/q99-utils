@@ -581,9 +581,11 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 parsed_since = parsed_since.replace(tzinfo=timezone.utc)
         except (AttributeError, ValueError):
             parsed_since = oldest
-        # Keep the original window while paging. Comparing against `oldest`
-        # would invalidate it on the very next call as the clock moves forward.
-        if parsed_since < retention_cutoff:
+        # Keep an in-progress page window even after its 90-day edge moves past
+        # the provider cutoff. Restart a cursor abandoned for over a day.
+        window_started = _date(window_end)
+        abandoned = window_started is None or window_started < int((now - timedelta(days=1)).timestamp())
+        if parsed_since < retention_cutoff and (not resuming_window or abandoned):
             next_url = None
             stream_index = 0
             resuming_window = False
