@@ -999,7 +999,7 @@ async def test_transcript_without_event_host_reads_meeting_host_or_skips():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("available,missing_meeting,expected_kind", [
-    (False, False, "removed"), (True, False, "permissions_changed"),
+    (False, False, "permissions_changed"), (True, False, "permissions_changed"),
     (True, True, "permissions_changed"),
 ])
 async def test_known_transcript_rechecks_availability_and_host(
@@ -1041,11 +1041,57 @@ async def test_known_transcript_rechecks_availability_and_host(
     found, _ = await item.files_discovery()
 
     assert [file.change_kind for file in found] == [expected_kind]
-    if available:
-        expected = [UNMAPPED] if missing_meeting else [PermissionTokens.email("new@example.com")]
-        assert found[0].permissions == expected
+    expected = [UNMAPPED] if missing_meeting else [PermissionTokens.email("new@example.com")]
+    assert found[0].permissions == expected
     assert calls.count("/v1/meetingTranscripts") == 2
-    assert ("/v1/admin/meetings/meeting1" in calls) is available
+    assert "/v1/admin/meetings/meeting1" in calls
+    assert calls.count("/v1/meetingTranscripts/t1/download") == (0 if missing_meeting else 1)
+
+
+@pytest.mark.asyncio
+async def test_known_transcript_is_removed_only_after_download_confirms_it_is_gone():
+    ref = "meeting/meeting1/transcript/t1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
+    client = AsyncMock()
+
+    async def request(path, *, params=None, **kwargs):
+        return page([])
+
+    client._request.side_effect = request
+    client._json.return_value = {"hostEmail": "host@example.com"}
+    client.download.side_effect = ResourceNotFound("Transcript deleted", source="webex_archive")
+    item.client = AsyncMock(return_value=client)
+
+    found, _ = await item.files_discovery()
+
+    assert len(found) == 1
+    assert found[0].reference == ref
+    assert found[0].change_kind == ChangeKind.REMOVED
+    client.download.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_other_hosts_transcript_missing_from_personal_list_stays_indexed_without_hourly_download():
+    ref = "meeting/meeting1/transcript/t1"
+    transcript = b"The team agreed to review the customer migration plan next week."
+    digest = hashlib.sha256(transcript).hexdigest()
+    item = integration({ref: IndexedFile(None, digest, [PermissionTokens.email("host@example.com")])})
+    client = AsyncMock()
+
+    async def request(path, *, params=None, **kwargs):
+        return page([])
+
+    client._request.side_effect = request
+    client._json.return_value = {"hostEmail": "host@example.com"}
+    client.download.return_value = transcript
+    item.client = AsyncMock(return_value=client)
+
+    first, cursor = await item.files_discovery()
+    item.load_sync_cursors.return_value = cursor
+    second, _ = await item.files_discovery()
+
+    assert first == second == []
+    client.download.assert_awaited_once()
 
 
 @pytest.mark.asyncio

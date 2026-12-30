@@ -458,6 +458,8 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
     ) -> DiscoveredFile | None:
         try:
             clean = await self._transcript_text(client, meeting_id, transcript_id)
+        except ResourceNotFound:
+            clean = None
         except WebexContentTooLarge:
             clean = None
         if clean is None:
@@ -767,11 +769,8 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                     if available is None:
                         changes.append(_unverified_content(ref))
                         continue
-                    if transcript_id not in available:
-                        changes.append(DiscoveredFile(
-                            name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED,
-                        ))
-                        continue
+                    # The caller's transcript list may omit another host's meeting.
+                    # A missing ID is not proof that the organizational copy was deleted.
                     if meeting_id not in meeting_hosts:
                         try:
                             meeting = await client._json(f"/admin/meetings/{quote(meeting_id, safe='')}")
