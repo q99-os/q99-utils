@@ -95,6 +95,52 @@ async def test_concurrent_rejections_refresh_one_token_pair(monkeypatch):
     assert (old_reads, refreshes, len(saved)) == (2, 1, 1)
 
 
+async def test_other_client_refresh_does_not_expire_same_grant(monkeypatch):
+    persisted = _credentials()
+    refreshes = 0
+    second_rejected = asyncio.Event()
+
+    def answer(request):
+        nonlocal refreshes
+        if request.url.path == "/2.0/token":
+            refreshes += 1
+            if refreshes == 1:
+                return httpx.Response(200, json={"access_token": "new-access", "refresh_token": "new-refresh"})
+            second_rejected.set()
+            return httpx.Response(400, json={"error": "invalid_grant"})
+        if request.headers["Authorization"] == "Bearer old-access":
+            return httpx.Response(401)
+        return httpx.Response(200, json={"id": 123})
+
+    _transport(monkeypatch, answer)
+
+    async def save(data):
+        nonlocal persisted
+        await second_rejected.wait()
+        persisted = data
+
+    async def reload():
+        return persisted
+
+    first = smartsheet.SmartsheetClient(_credentials(), on_refresh=save, reload_credentials=reload)
+    second = smartsheet.SmartsheetClient(_credentials(), on_refresh=save, reload_credentials=reload)
+    assert await asyncio.gather(first.me(), second.me()) == [{"id": 123}, {"id": 123}]
+    assert refreshes == 2
+
+
+async def test_unavailable_company_app_is_transient_for_personal_grant():
+    provider = SimpleNamespace(app_credentials=AsyncMock(return_value=None))
+    integration = smartsheet.SmartsheetIntegration(
+        SourceEnum.smartsheet, um_sdk=AsyncMock(), context=IntegrationContext(company_app=provider),
+    )
+    personal = OnboardingData(
+        source=SourceEnum.smartsheet, integration_type=IntegrationTypeEnum.bot,
+        api_key="personal-access", refresh_token="personal-refresh",
+    )
+    with pytest.raises(smartsheet.IntegrationError, match="company OAuth app is unavailable"):
+        await integration.client(personal)
+
+
 @pytest.mark.parametrize("provider_error,exception", [
     ("invalid_grant", CredentialExpired),
     ("invalid_client", AppCredentialExpired),
@@ -186,17 +232,26 @@ async def test_sheet_access_loss_removes_stale_index():
     assert cursors == {"sheet_versions": {}}
 
 
-async def test_transient_page_failure_does_not_remove_indexed_pages():
+async def test_unchecked_sheet_revokes_its_index_without_blocking_other_sheets():
     ref = "sheets/123/pages/1"
     stored = {ref: SimpleNamespace(content_hash="old", permissions=[PermissionTokens.email("reader@example.com")])}
-    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
-    integration.client = AsyncMock(return_value=SimpleNamespace(
+    integration = _indexer(roots=["123", "456"], indexed=stored, versions={"123": 3})
+    async def page(sheet_id, page_number):
+        if sheet_id == "123":
+            raise smartsheet.IntegrationError("Temporary provider failure")
+        return _sheet([7419])
+    client = SimpleNamespace(
         get=AsyncMock(return_value={"version": 4}),
-        sheet_page=AsyncMock(side_effect=smartsheet.IntegrationError("Temporary provider failure")),
-    ))
+        sheet_page=AsyncMock(side_effect=page),
+        sheet_permissions=AsyncMock(return_value=[PermissionTokens.email("reader@example.com")]),
+    )
+    integration.client = AsyncMock(return_value=client)
 
-    with pytest.raises(smartsheet.IntegrationError, match="Temporary provider failure"):
-        await integration.files_discovery()
+    found, cursors = await integration.files_discovery()
+    assert {(item.reference, item.change_kind) for item in found} == {
+        (ref, ChangeKind.REMOVED), ("sheets/456/pages/1", ChangeKind.ADDED),
+    }
+    assert cursors == {"sheet_versions": {"456": 4}}
 
 
 async def test_share_lookup_failure_removes_old_readers():
@@ -218,7 +273,42 @@ async def test_share_lookup_failure_removes_old_readers():
     assert cursors == {"sheet_versions": {}}
 
 
-async def test_failed_page_is_reingested_when_sheet_version_is_unchanged():
+@pytest.mark.parametrize("error", [CredentialExpired, AppCredentialExpired])
+async def test_permission_lookup_rejected_grant_requires_reconnect(error):
+    integration = _indexer(roots=["123"])
+    integration.client = AsyncMock(return_value=SimpleNamespace(
+        get=AsyncMock(return_value={"version": 3}),
+        sheet_page=AsyncMock(return_value=_sheet([7419])),
+        sheet_permissions=AsyncMock(side_effect=error("Reconnect Smartsheet", source="smartsheet")),
+    ))
+
+    with pytest.raises(error):
+        await integration.files_discovery()
+
+
+async def test_edit_during_sync_preserves_old_page_and_updates_its_acl():
+    ref = "sheets/123/pages/1"
+    stored = {ref: SimpleNamespace(
+        content_hash="old", permissions=[PermissionTokens.email("former@example.com")], status="success"
+    )}
+    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
+    client = SimpleNamespace(
+        get=AsyncMock(side_effect=[{"version": 4}, {"version": 5}]),
+        sheet_page=AsyncMock(return_value={**_sheet([7419]), "owner": "owner@example.com"}),
+        sheet_permissions=AsyncMock(return_value=[PermissionTokens.email("new@example.com")]),
+    )
+    integration.client = AsyncMock(return_value=client)
+
+    found, cursors = await integration.files_discovery()
+
+    assert [(item.reference, item.change_kind) for item in found] == [
+        (ref, ChangeKind.PERMISSIONS_CHANGED)
+    ]
+    assert found[0].permissions == [PermissionTokens.email("new@example.com")]
+    assert cursors == {"sheet_versions": {"123": 3}}
+
+
+async def test_failed_page_is_not_reingested_when_sheet_version_is_unchanged():
     ref = "sheets/123/pages/1"
     sheet = _sheet([7419])
     digest = hashlib.sha256(smartsheet._row_document(sheet).encode("utf-8")).hexdigest()
@@ -235,9 +325,7 @@ async def test_failed_page_is_reingested_when_sheet_version_is_unchanged():
 
     found, _ = await integration.files_discovery()
 
-    assert [(item.reference, item.change_kind) for item in found] == [
-        (ref, ChangeKind.UPDATED)
-    ]
+    assert found == []
     client.sheet_page.assert_awaited_once()
 
 

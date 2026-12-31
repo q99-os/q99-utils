@@ -37,4 +37,14 @@ def app_source_for(source: Any) -> Optional[SourceEnum]:
         return None
 
 
-__all__ = ["APP_SOURCE_BY_SOURCE", "app_source_for"]
+def choose_company_app(credentials: list[dict], source: str) -> Optional[dict]:
+    """Smartsheet's OAuth app survives a paused Company index; other apps require activation."""
+    active = [row for row in credentials if row.get("is_active")]
+    if active:
+        return min(active, key=lambda row: str(row.get("id")))
+    if source == str(SourceEnum.smartsheet_archive) and len(credentials) == 1:
+        return credentials[0]
+    return None
+
+
+__all__ = ["APP_SOURCE_BY_SOURCE", "app_source_for", "choose_company_app"]

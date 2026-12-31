@@ -139,3 +139,12 @@ async def test_smartsheet_uses_company_region_for_its_oauth_app():
 
     assert resolved.api_base == "https://api.smartsheet.eu/2.0"
     assert provider.asked == ["smartsheet_archive"]
+
+
+def test_paused_smartsheet_index_keeps_its_oauth_app_unambiguous():
+    from q99_utils.integrations.core.company_apps import choose_company_app
+
+    paused = {"id": "one", "is_active": False, "client_id": "configured-app"}
+    assert choose_company_app([paused], "smartsheet_archive") is paused
+    assert choose_company_app([paused], "google_oauth_app") is None
+    assert choose_company_app([paused, {"id": "two", "is_active": False}], "smartsheet_archive") is None

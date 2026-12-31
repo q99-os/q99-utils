@@ -25,6 +25,10 @@ from q99_utils.models import OnboardingData
 from q99_utils.models import PermissionTokens
 from q99_utils.integrations.core import classify_change
 from q99_utils.integrations.discovery import ChangeKind, DiscoveredFile, ResourceNode
+from q99_utils.logger import get_logger
+
+
+logger = get_logger(__name__)
 
 
 # Fixed provider hosts: a configured region can never turn OAuth or MCP into an
@@ -120,28 +124,54 @@ class SmartsheetClient:
         self,
         credentials: OnboardingData,
         on_refresh: Callable[[OnboardingData], Awaitable[None]] | None = None,
+        reload_credentials: Callable[[], Awaitable[OnboardingData]] | None = None,
     ) -> None:
         if not credentials.api_key:
             raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
         self.credentials = credentials
         self.base, _, self.mcp_url = region_urls(credentials.api_base)
         self.on_refresh = on_refresh
+        self.reload_credentials = reload_credentials
         self._refresh_lock = asyncio.Lock()
+
+    async def _use_persisted_token(self, rejected_access_token: str) -> bool:
+        if self.reload_credentials is None:
+            return False
+        latest = await self.reload_credentials()
+        if latest.api_key == rejected_access_token:
+            return False
+        self.credentials = latest
+        return True
 
     async def _refresh(self, rejected_access_token: str) -> None:
         async with self._refresh_lock:
             credentials = self.credentials
             if credentials.api_key != rejected_access_token:
                 return  # another request already persisted the replacement pair
+            if await self._use_persisted_token(rejected_access_token):
+                return
             if not all((credentials.refresh_token, credentials.client_id, credentials.client_secret)):
                 raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
-            tokens = await exchange_token(
-                api_base=self.base,
-                client_id=credentials.client_id,
-                client_secret=credentials.client_secret,
-                grant_type="refresh_token",
-                value=credentials.refresh_token,
-            )
+            try:
+                tokens = await exchange_token(
+                    api_base=self.base,
+                    client_id=credentials.client_id,
+                    client_secret=credentials.client_secret,
+                    grant_type="refresh_token",
+                    value=credentials.refresh_token,
+                )
+            except CredentialExpired:
+                if self.reload_credentials is None:
+                    raise
+                # Another worker may have rotated this pair after our first read.
+                # Wait for its persistence before treating the grant as lost.
+                for delay in (0.5, 1, 2, 4, 8, 16):
+                    if await self._use_persisted_token(rejected_access_token):
+                        return
+                    await asyncio.sleep(delay)
+                if await self._use_persisted_token(rejected_access_token):
+                    return
+                raise
             updated = credentials.model_copy(update={
                 "api_key": tokens["access_token"],
                 "refresh_token": tokens["refresh_token"],
@@ -208,7 +238,8 @@ class SmartsheetClient:
 
     async def sheet_permissions(self, sheet_id: str, sheet: dict) -> list[str]:
         """Resolve direct, workspace and group shares to QuantOS email ACLs."""
-        emails = {sheet["owner"].strip().lower()} if sheet.get("owner") else set()
+        owner = sheet.get("owner")
+        emails = {owner.strip().lower()} if isinstance(owner, str) and owner.strip() else set()
         group_ids: set[str] = set()
         for scope in ("ITEM", "WORKSPACE"):
             key = None
@@ -236,11 +267,19 @@ class SmartsheetIntegration(SourceIntegrationInterface):
     async def client(self, data: OnboardingData | None = None) -> SmartsheetClient:
         if data is not None:
             credentials = data if self.source == SourceEnum.smartsheet_archive else await self.with_company_app(data)
+            if self.source == SourceEnum.smartsheet and not all((credentials.client_id, credentials.client_secret)):
+                raise IntegrationError("Smartsheet's company OAuth app is unavailable. Try again shortly.")
             return SmartsheetClient(credentials)
         credentials = await self.get_credentials()
         if self.source != SourceEnum.smartsheet_archive:
             credentials = await self.with_company_app(credentials)
-        return SmartsheetClient(credentials, on_refresh=self.persist_tokens)
+            if not all((credentials.client_id, credentials.client_secret)):
+                raise IntegrationError("Smartsheet's company OAuth app is unavailable. Try again shortly.")
+        async def reload_credentials() -> OnboardingData:
+            latest = await self.get_credentials()
+            return latest if self.source == SourceEnum.smartsheet_archive else await self.with_company_app(latest)
+
+        return SmartsheetClient(credentials, on_refresh=self.persist_tokens, reload_credentials=reload_credentials)
 
     async def test_connection(self, data: OnboardingData) -> None:
         await (await self.client(data)).me()
@@ -288,11 +327,26 @@ class SmartsheetIntegration(SourceIntegrationInterface):
             old_refs = {ref for ref in stored if ref.startswith(prefix)}
             sheet_found: set[str] = set()
             sheet_changed: list[DiscoveredFile] = []
+            permissions: list[str] | None = None
+            first: dict = {}
+
+            def retain_old_pages() -> None:
+                found.update(old_refs)
+                for ref in old_refs:
+                    if sorted(stored[ref].permissions) != permissions:
+                        changed.append(DiscoveredFile(
+                            name=f"Smartsheet {sheet_id}.md", reference=ref,
+                            source_owner=first.get("owner") if isinstance(first.get("owner"), str) else None,
+                            permissions=permissions, change_kind=ChangeKind.PERMISSIONS_CHANGED,
+                        ))
+
             try:
                 before = (await client.get(f"sheets/{sheet_id}/version"))["version"]
                 first = await client.sheet_page(sheet_id, 1)
                 try:
                     permissions = await client.sheet_permissions(sheet_id, first)
+                except (CredentialExpired, AppCredentialExpired):
+                    raise
                 except (IntegrationError, httpx.HTTPError, KeyError, TypeError, ValueError):
                     # An unreadable ACL must revoke the indexed pages, even if the
                     # sheet contents are still accessible to the service account.
@@ -301,16 +355,8 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                 if not permissions:
                     versions.pop(sheet_id, None)
                     continue
-                if (versions.get(sheet_id) == before and old_refs
-                        and all(getattr(stored[ref], "status", None) == "success" for ref in old_refs)):
-                    found.update(old_refs)
-                    for ref in old_refs:
-                        if sorted(stored[ref].permissions) != permissions:
-                            changed.append(DiscoveredFile(
-                                name=f"Smartsheet {sheet_id}.md", reference=ref,
-                                source_owner=first.get("owner") if isinstance(first.get("owner"), str) else None,
-                                permissions=permissions, change_kind=ChangeKind.PERMISSIONS_CHANGED,
-                            ))
+                if versions.get(sheet_id) == before and old_refs:
+                    retain_old_pages()
                     continue
                 total_pages = max(1, math.ceil(first.get("totalRowCount", len(first.get("rows", []))) / SHEET_PAGE_SIZE))
                 for page_number in range(1, total_pages + 1):
@@ -327,8 +373,6 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                         stored_perms=previous.permissions, content_hash=digest,
                         source_modified_at=None, source_perms=permissions,
                     ) if previous else ChangeKind.ADDED)
-                    if previous and getattr(previous, "status", None) != "success":
-                        kind = ChangeKind.UPDATED
                     if kind:
                         sheet_changed.append(DiscoveredFile(
                             name=f"{sheet.get('name') or sheet_id} - page {page_number}.md",
@@ -338,10 +382,24 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                         ))
                 after = (await client.get(f"sheets/{sheet_id}/version"))["version"]
                 if before != after:
-                    raise IntegrationError("Smartsheet changed during sync. Try again.")
+                    # The snapshot is inconsistent. Keep old content while applying
+                    # the freshly checked ACL; the next run will read the new version.
+                    retain_old_pages()
+                    continue
             except SheetUnavailable:
                 # The sheet is gone or no longer shared with the service account.
                 versions.pop(sheet_id, None)
+                continue
+            except (CredentialExpired, AppCredentialExpired):
+                raise
+            except (IntegrationError, httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+                # A failed ACL check cannot keep old readers. After a successful
+                # check, a transient content/version error can keep the old pages.
+                if permissions:
+                    retain_old_pages()
+                else:
+                    versions.pop(sheet_id, None)
+                logger.warning("Smartsheet sheet %s could not be fully checked", sheet_id, exc_info=True)
                 continue
             found.update(sheet_found)
             changed.extend(sheet_changed)
