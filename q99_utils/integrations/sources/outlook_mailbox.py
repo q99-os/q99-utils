@@ -25,7 +25,10 @@ from q99_utils.integrations.core import (
     graph_request,
     register,
 )
+from q99_utils.logger import get_logger
 from q99_utils.models import OnboardingData
+
+logger = get_logger(__name__)
 
 GRAPH_SUBSCRIPTIONS_URL = f"{GRAPH_BASE_URL}/subscriptions"
 FILE_ATTACHMENT = "#microsoft.graph.fileAttachment"
@@ -87,8 +90,9 @@ class OutlookMailboxIntegration(MicrosoftGraphAuth, MailboxIntegration):
                 ))
         except AccessDenied as exc:
             # The app still gets a token but may no longer read the mailbox: only the admin can fix it.
+            logger.warning("Microsoft refused to read %s: %s", data.mailbox_address, exc)
             raise CredentialExpired(
-                f"The app can no longer read {data.mailbox_address}: {exc}", source=str(self.source)
+                f"The app can no longer read {data.mailbox_address}.", source=str(self.source)
             ) from exc
         return messages
 
