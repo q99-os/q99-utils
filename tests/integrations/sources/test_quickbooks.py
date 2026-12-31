@@ -146,6 +146,21 @@ async def test_stored_session_wires_the_user_manager_refresh():
 
 
 @pytest.mark.asyncio
+async def test_stored_session_rejects_a_connection_deactivated_after_listing():
+    sdk = AsyncMock()
+    sdk.get_credential.return_value = {
+        "source": "quickbooks", "integration_type": "file_system", "realm_id": "123",
+        "client_id": "app", "client_secret": "secret", "api_key": "old",
+        "refresh_token": "old-refresh", "is_active": False,
+    }
+    integration = QuickBooksIntegration(SourceEnum.quickbooks, sdk)
+    integration.credential_id = "credential-1"
+    with pytest.raises(AccessDenied, match="inactive"):
+        async with integration.session():
+            pytest.fail("An inactive company must not reach QuickBooks")
+
+
+@pytest.mark.asyncio
 async def test_reactivation_persists_rotated_tokens_before_enabling_connection(monkeypatch):
     sdk = AsyncMock()
     integration = QuickBooksIntegration(SourceEnum.quickbooks, sdk)

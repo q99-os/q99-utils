@@ -350,6 +350,8 @@ class QuickBooksIntegration(SourceIntegrationInterface):
     async def session(self, data: OnboardingData | None = None) -> AsyncIterator[QuickBooksClient]:
         stored = data is None
         credentials = data or await self.get_credentials()
+        if stored and self.credentials is not None and not self.credentials.get("is_active", True):
+            raise AccessDenied("QuickBooks is inactive.")
         if not all((credentials.realm_id, credentials.client_id, credentials.client_secret,
                     credentials.api_key, credentials.refresh_token)):
             raise CredentialValidationError("QuickBooks connection is incomplete.", source="quickbooks")
