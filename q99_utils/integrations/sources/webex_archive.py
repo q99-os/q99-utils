@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
 from bisect import bisect_right
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -63,6 +64,15 @@ def _webex_time(value: datetime) -> str:
 
 def _attachment_ref(room_id: str, message_id: str, url: str) -> str:
     return f"room/{quote(room_id, safe='')}/message/{quote(message_id, safe='')}/attachment/{quote(url, safe='')}"
+
+
+def _transcript_name(title: str | None, meeting_id: str) -> str:
+    if isinstance(title, str):
+        safe = re.sub(r'[^\w .()-]+', ' ', title, flags=re.UNICODE)
+        safe = re.sub(r'\s+', ' ', safe).strip(' .')[:100].rstrip(' .')
+        if safe:
+            return f"Webex transcript - {safe}.txt"
+    return f"Webex transcript {meeting_id}.txt"
 
 
 def _unverified_content(ref: str) -> DiscoveredFile:
@@ -396,31 +406,48 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         if not (meeting_id and transcript_id):
             return None
         ref = f"meeting/{quote(meeting_id, safe='')}/transcript/{quote(transcript_id, safe='')}"
+        previous = known.get(ref)
         host = data.get("hostEmail")
-        if not isinstance(host, str) or "@" not in host:
+        title = data.get("meetingTitle") or data.get("meetingTopic")
+        title = title.strip() if isinstance(title, str) else None
+        needs_host = not isinstance(host, str) or "@" not in host
+        needs_title = not title and (not previous or previous.name == _transcript_name(None, meeting_id))
+        if needs_host or needs_title:
             try:
                 meeting = await client._json(f"/admin/meetings/{quote(meeting_id, safe='')}")
             except AccessDenied:
-                if ref in known:
+                if needs_host and previous:
                     return _unverified_content(ref)
-                skipped["missing_host"] += 1
-                return None
+                if needs_host:
+                    skipped["missing_host"] += 1
+                    return None
+                meeting = {}
             except ResourceNotFound:
-                skipped["missing_host"] += 1
-                return None
-            host = meeting.get("hostEmail")
+                if needs_host:
+                    skipped["missing_host"] += 1
+                    return None
+                meeting = {}
+            if not isinstance(meeting, dict):
+                meeting = {}
+            host = host if not needs_host else meeting.get("hostEmail")
+            meeting_title = meeting.get("title")
+            title = title or (meeting_title.strip() if isinstance(meeting_title, str) else None)
         if not isinstance(host, str) or "@" not in host:
             skipped["missing_host"] += 1
             return None
         permissions = [PermissionTokens.email(host)]
-        previous = known.get(ref)
+        name = _transcript_name(title, meeting_id) if title else (
+            previous.name if previous and previous.name else _transcript_name(None, meeting_id)
+        )
         if previous:
             if _source_permissions(previous.permissions) != permissions:
                 return DiscoveredFile(
-                    name=ref.rsplit("/", 1)[-1], reference=ref,
+                    name=name, reference=ref,
                     source_owner=host.strip().lower(), permissions=permissions,
                     change_kind=ChangeKind.PERMISSIONS_CHANGED,
                 )
+            if title and previous.name != name:
+                return DiscoveredFile(name=name, reference=ref, change_kind=ChangeKind.METADATA_CHANGED)
             return None
         try:
             clean = await self._transcript_text(client, meeting_id, transcript_id)
@@ -442,7 +469,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         encoded = clean.encode("utf-8")
         digest = hashlib.sha256(encoded).hexdigest()
         return DiscoveredFile(
-            name=f"Webex transcript {meeting_id}.txt", reference=ref,
+            name=name, reference=ref,
             mime_type="text/plain", file_size=len(encoded), content_hash=digest,
             source_owner=host.strip().lower(),
             source_modified_at=_date(event.get("created")), permissions=permissions,
@@ -473,7 +500,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
 
     async def _rechecked_transcript(
         self, client: WebexClient, ref: str, meeting_id: str, transcript_id: str,
-        previous_hash: str | None, permissions: list[str],
+        previous_hash: str | None, permissions: list[str], name: str | None,
     ) -> DiscoveredFile | None:
         try:
             clean = await self._transcript_text(client, meeting_id, transcript_id)
@@ -490,7 +517,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
         if digest == previous_hash:
             return None
         return DiscoveredFile(
-            name=f"Webex transcript {meeting_id}.txt", reference=ref,
+            name=name or _transcript_name(None, meeting_id), reference=ref,
             mime_type="text/plain", file_size=len(encoded), content_hash=digest,
             source_owner=(permissions[0][6:] if permissions and permissions[0].startswith("email:") else None),
             permissions=permissions, change_kind=ChangeKind.UPDATED,
@@ -784,6 +811,11 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                 and "/transcript/" in ref and len(ref.split("/")) == 4
             )
             transcript_ref_set = set(transcript_refs)
+            transcript_names = {
+                change.reference: change.name for change in changes
+                if change.reference in transcript_ref_set
+                and change.change_kind in {ChangeKind.METADATA_CHANGED, ChangeKind.PERMISSIONS_CHANGED}
+            }
             previous_recheck = current.get("webex_transcript_recheck_after")
             due = _date(current.get("webex_transcript_recheck_due"))
             recheck_due = isinstance(previous_recheck, str) or due is None or due <= int(now.timestamp())
@@ -830,6 +862,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                         try:
                             changed = await self._rechecked_transcript(
                                 client, ref, meeting_id, transcript_id, previous.content_hash, permissions,
+                                transcript_names.get(ref) or previous.name,
                             )
                         except AccessDenied:
                             changes.append(_unverified_content(ref))
@@ -837,9 +870,9 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                         if changed:
                             changes.append(changed)
                             continue
-                    if _source_permissions(previous.permissions) != permissions:
+                    if ref not in transcript_names and _source_permissions(previous.permissions) != permissions:
                         changes.append(DiscoveredFile(
-                            name=ref.rsplit("/", 1)[-1], reference=ref,
+                            name=previous.name or _transcript_name(None, meeting_id), reference=ref,
                             source_owner=(permissions[0][6:] if permissions and permissions[0].startswith("email:")
                                           else None),
                             permissions=permissions, change_kind=ChangeKind.PERMISSIONS_CHANGED,

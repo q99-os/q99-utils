@@ -172,6 +172,7 @@ async def test_transcript_catalog_discovers_meeting_without_compliance_event():
     assert [(change.reference, change.permissions) for change in changes] == [
         ("meeting/meeting-1/transcript/transcript-1", [PermissionTokens.email("host@example.com")]),
     ]
+    assert changes[0].name == "Webex transcript - Weekly review.txt"
     assert requested_windows
     assert all(window["siteUrl"] == "example.webex.com" for window in requested_windows)
     assert all((_date(window["to"]) - _date(window["from"])) <= 30 * 86400
@@ -1053,6 +1054,41 @@ async def test_transcript_event_does_not_reset_quantos_readers():
     }}, client, {ref: previous}, Counter())
 
     assert found is None
+
+
+@pytest.mark.asyncio
+async def test_existing_transcript_gets_a_safe_title_without_redownloading():
+    ref = "meeting/meeting1/transcript/t1"
+    previous = IndexedFile(None, None, [PermissionTokens.email("host@example.com")],
+                           "Webex transcript meeting1.txt")
+    item = integration({ref: previous})
+    client = AsyncMock()
+    client._json.return_value = {"title": "Weekly / operations\nreview", "hostEmail": "host@example.com"}
+
+    found = await item._created_transcript({"data": {
+        "id": "t1", "meetingId": "meeting1", "hostEmail": "host@example.com",
+    }}, client, {ref: previous}, Counter())
+
+    assert found.change_kind == ChangeKind.METADATA_CHANGED
+    assert found.name == "Webex transcript - Weekly operations review.txt"
+    client.download.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_existing_transcript_keeps_its_name_when_title_is_unavailable():
+    ref = "meeting/meeting1/transcript/t1"
+    previous = IndexedFile(None, None, [PermissionTokens.email("host@example.com")],
+                           "Webex transcript - Weekly review.txt")
+    item = integration({ref: previous})
+    client = AsyncMock()
+
+    found = await item._created_transcript({"data": {
+        "id": "t1", "meetingId": "meeting1", "hostEmail": "host@example.com",
+    }}, client, {ref: previous}, Counter())
+
+    assert found is None
+    client._json.assert_not_awaited()
+    client.download.assert_not_awaited()
 
 
 @pytest.mark.asyncio

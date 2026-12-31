@@ -10,6 +10,7 @@ class ChangeKind(StrEnum):
     ADDED = "added"
     UPDATED = "updated"
     PERMISSIONS_CHANGED = "permissions_changed"
+    METADATA_CHANGED = "metadata_changed"
     REMOVED = "removed"
     MOVED = "moved"
 
