@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import httpx
 import pytest
@@ -64,6 +65,34 @@ async def test_expired_token_rotates_pair_and_persists_before_retry(monkeypatch)
     assert await client.me() == {"id": 123}
     assert client.credentials.refresh_token == "new-refresh"
     assert [call.url.path for call in calls] == ["/2.0/users/me", "/2.0/token", "/2.0/users/me"]
+
+
+async def test_concurrent_rejections_refresh_one_token_pair(monkeypatch):
+    old_reads = 0
+    refreshes = 0
+    both_rejected = asyncio.Event()
+    saved = []
+
+    async def answer(request):
+        nonlocal old_reads, refreshes
+        if request.url.path == "/2.0/token":
+            refreshes += 1
+            return httpx.Response(200, json={"access_token": "new-access", "refresh_token": "new-refresh"})
+        if request.headers["Authorization"] == "Bearer old-access":
+            old_reads += 1
+            if old_reads == 2:
+                both_rejected.set()
+            await both_rejected.wait()
+            return httpx.Response(401)
+        return httpx.Response(200, json={"id": request.url.path})
+
+    _transport(monkeypatch, answer)
+    client = smartsheet.SmartsheetClient(_credentials(), on_refresh=AsyncMock(side_effect=saved.append))
+
+    first, second = await asyncio.gather(client.get("sheets/1"), client.get("sheets/2"))
+
+    assert {first["id"], second["id"]} == {"/2.0/sheets/1", "/2.0/sheets/2"}
+    assert (old_reads, refreshes, len(saved)) == (2, 1, 1)
 
 
 @pytest.mark.parametrize("provider_error,exception", [

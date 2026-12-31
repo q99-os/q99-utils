@@ -126,36 +126,41 @@ class SmartsheetClient:
         self.credentials = credentials
         self.base, _, self.mcp_url = region_urls(credentials.api_base)
         self.on_refresh = on_refresh
+        self._refresh_lock = asyncio.Lock()
 
-    async def _refresh(self) -> None:
-        credentials = self.credentials
-        if not all((credentials.refresh_token, credentials.client_id, credentials.client_secret)):
-            raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
-        tokens = await exchange_token(
-            api_base=self.base,
-            client_id=credentials.client_id,
-            client_secret=credentials.client_secret,
-            grant_type="refresh_token",
-            value=credentials.refresh_token,
-        )
-        updated = credentials.model_copy(update={
-            "api_key": tokens["access_token"],
-            "refresh_token": tokens["refresh_token"],
-        })
-        if self.on_refresh:
-            await self.on_refresh(updated)
-        self.credentials = updated
+    async def _refresh(self, rejected_access_token: str) -> None:
+        async with self._refresh_lock:
+            credentials = self.credentials
+            if credentials.api_key != rejected_access_token:
+                return  # another request already persisted the replacement pair
+            if not all((credentials.refresh_token, credentials.client_id, credentials.client_secret)):
+                raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
+            tokens = await exchange_token(
+                api_base=self.base,
+                client_id=credentials.client_id,
+                client_secret=credentials.client_secret,
+                grant_type="refresh_token",
+                value=credentials.refresh_token,
+            )
+            updated = credentials.model_copy(update={
+                "api_key": tokens["access_token"],
+                "refresh_token": tokens["refresh_token"],
+            })
+            if self.on_refresh:
+                await self.on_refresh(updated)
+            self.credentials = updated
 
     async def me(self) -> dict:
         """Validate the grant and refresh once before handing its token to MCP."""
         for attempt in range(2):
+            access_token = self.credentials.api_key
             async with httpx.AsyncClient(timeout=20) as client:
                 response = await client.get(
                     f"{self.base}/users/me",
-                    headers={"Authorization": f"Bearer {self.credentials.api_key}"},
+                    headers={"Authorization": f"Bearer {access_token}"},
                 )
             if response.status_code == 401 and attempt == 0:
-                await self._refresh()
+                await self._refresh(access_token)
                 continue
             if response.status_code == 401:
                 raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
@@ -170,14 +175,15 @@ class SmartsheetClient:
         """Read REST data with one token refresh and bounded provider throttling."""
         refreshed = False
         for attempt in range(6):
+            access_token = self.credentials.api_key
             async with httpx.AsyncClient(timeout=40) as client:
                 response = await client.get(
                     f"{self.base}/{path.lstrip('/')}",
                     params=params,
-                    headers={"Authorization": f"Bearer {self.credentials.api_key}"},
+                    headers={"Authorization": f"Bearer {access_token}"},
                 )
             if response.status_code == 401 and not refreshed:
-                await self._refresh()
+                await self._refresh(access_token)
                 refreshed = True
                 continue
             if response.status_code == 401:
