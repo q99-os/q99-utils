@@ -136,6 +136,7 @@ async def test_outlook_mailbox_access_revoked_is_an_expired_credential(monkeypat
         await integration.list_inbox_messages(credentials, datetime(2026, 10, 29, tzinfo=timezone.utc))
 
     assert raised.value.source == str(SourceEnum.outlook_mailbox)
+    assert str(raised.value) == "The app can no longer read quantos@acme.com."
 
 
 async def test_graph_access_denied_is_still_an_integration_error(monkeypatch):
