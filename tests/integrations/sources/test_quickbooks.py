@@ -291,6 +291,12 @@ async def test_malformed_company_info_and_faults_are_rejected():
         with pytest.raises(IntegrationError, match="could not complete"):
             await client(http, lambda *_: None).query_page("Customer")
 
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _: httpx.Response(400, json={"Fault": {"Error": [{"Message": "Invalid amount"}]}})
+    )) as http:
+        with pytest.raises(IntegrationError, match="Invalid amount"):
+            await client(http, lambda *_: None).create_customer("Acme")
+
 
 @pytest.mark.asyncio
 async def test_record_read_checks_entity_and_id():
@@ -343,6 +349,7 @@ async def test_full_sync_indexes_selected_categories_and_removes_deselected_ones
         ("Customer/7", ChangeKind.ADDED), ("Invoice/9", ChangeKind.REMOVED),
     }
     assert state["quickbooks_roots"] == ["Customer"]
+    assert state["quickbooks_last_full_scan_at"] == state["quickbooks_last_scan_at"]
     assert next(row for row in changes if row.reference == "Customer/7").source_owner == "quickbooks:123"
 
 
@@ -353,6 +360,7 @@ async def test_cdc_removes_deleted_record_without_full_scan():
     qb.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Customer"]))
     qb.load_sync_cursors = AsyncMock(return_value={
         "quickbooks_last_scan_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
+        "quickbooks_last_full_scan_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
         "quickbooks_roots": ["Customer"],
     })
     qb.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value={"Customer/7": object()}))
@@ -367,6 +375,57 @@ async def test_cdc_removes_deleted_record_without_full_scan():
     qb.session = session
     changes, _ = await qb.files_discovery()
     assert [(row.reference, row.change_kind) for row in changes] == [("Customer/7", ChangeKind.REMOVED)]
+
+
+@pytest.mark.asyncio
+async def test_full_scan_verifies_missing_records_before_removing_them():
+    qb = QuickBooksIntegration(SourceEnum.quickbooks, AsyncMock())
+    qb.credential_id = "credential"
+    qb.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Customer"], realm_id="123"))
+    qb.load_sync_cursors = AsyncMock(return_value={})
+    known = {"Customer/7": object(), "Customer/8": object()}
+    qb.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value=known))
+    qb._discovered = lambda entity, row, known: None
+
+    async def pages(entity):
+        yield [{"Id": "8", "DisplayName": "Another customer"}]
+
+    client = SimpleNamespace(query_pages=pages, record=AsyncMock(return_value={
+        "Id": "7", "DisplayName": "Still present",
+    }))
+
+    @asynccontextmanager
+    async def session(*_):
+        yield client
+
+    qb.session = session
+    changes, _ = await qb.files_discovery()
+    assert changes == []
+    client.record.assert_awaited_once_with("Customer", "7")
+
+
+@pytest.mark.asyncio
+async def test_incremental_sync_keeps_full_scan_due_date():
+    qb = QuickBooksIntegration(SourceEnum.quickbooks, AsyncMock())
+    qb.credential_id = "credential"
+    qb.get_credentials = AsyncMock(return_value=SimpleNamespace(root_folders=["Customer"]))
+    full_scan_at = (datetime.now(UTC) - timedelta(days=3)).isoformat()
+    qb.load_sync_cursors = AsyncMock(return_value={
+        "quickbooks_last_scan_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
+        "quickbooks_last_full_scan_at": full_scan_at,
+        "quickbooks_roots": ["Customer"],
+    })
+    qb.context.file_store = SimpleNamespace(indexed_files=AsyncMock(return_value={"Customer/7": object()}))
+    client = SimpleNamespace(changes=AsyncMock(return_value={"CDCResponse": [{"QueryResponse": []}] }))
+
+    @asynccontextmanager
+    async def session(*_):
+        yield client
+
+    qb.session = session
+    _, state = await qb.files_discovery()
+    assert state["quickbooks_last_full_scan_at"] == full_scan_at
+    client.changes.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -386,8 +445,29 @@ async def test_invoice_write_requires_existing_item_and_uses_selected_realm():
     assert result["Id"] == "12"
     assert requests[0].method == "POST"
     assert requests[0].url.path == "/v3/company/123/invoice"
+    assert requests[0].url.params["requestid"]
     assert requests[0].headers["Authorization"] == "Bearer old"
     assert b'"CustomerRef":{"value":"5"}' in requests[0].content
+
+
+@pytest.mark.asyncio
+async def test_a_retried_write_uses_the_same_intuit_request_id():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("response lost")
+        return httpx.Response(200, json={"Customer": {"Id": "42"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        qb = client(http, lambda *_: None)
+        with pytest.raises(httpx.ReadTimeout):
+            await qb.create_customer("Acme", request_id="same-confirmed-form")
+        assert (await qb.create_customer("Acme", request_id="same-confirmed-form"))["Id"] == "42"
+    assert [request.url.params["requestid"] for request in requests] == [
+        "same-confirmed-form", "same-confirmed-form",
+    ]
 
 
 @pytest.mark.asyncio

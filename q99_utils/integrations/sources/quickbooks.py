@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import httpx
 from fastapi import HTTPException
@@ -80,6 +81,20 @@ def _error_field(response: httpx.Response, field: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _fault_message(body: dict) -> str | None:
+    query_response = body.get("QueryResponse")
+    fault = body.get("Fault")
+    if fault is None and isinstance(query_response, dict):
+        fault = query_response.get("Fault")
+    if fault is None:
+        return None
+    errors = fault.get("Error") if isinstance(fault, dict) else None
+    first = errors[0] if isinstance(errors, list) and errors else None
+    message = first.get("Message") if isinstance(first, dict) else None
+    detail = str(message).strip()[:200] if message else ""
+    return f"QuickBooks could not complete the request: {detail}" if detail else "QuickBooks could not complete the request."
+
+
 def _response_body(response: httpx.Response) -> dict:
     match response.status_code:
         case 403:
@@ -87,11 +102,18 @@ def _response_body(response: httpx.Response) -> dict:
         case 404:
             raise ResourceNotFound("QuickBooks resource not found.", source="quickbooks")
         case status if status >= 400:
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            message = _fault_message(body) if isinstance(body, dict) else None
+            if message:
+                raise IntegrationError(message)
             raise IntegrationError(f"QuickBooks request failed ({status}).")
     body = _json_object(response, "QuickBooks returned an invalid response.")
-    query_response = body.get("QueryResponse")
-    if "Fault" in body or (isinstance(query_response, dict) and "Fault" in query_response):
-        raise IntegrationError("QuickBooks could not complete the request.")
+    message = _fault_message(body)
+    if message:
+        raise IntegrationError(message)
     return body
 
 
@@ -208,8 +230,11 @@ class QuickBooksClient:
     async def _get(self, path: str, params: dict | None = None) -> dict:
         return await self._request("GET", path, params=params)
 
-    async def _post(self, path: str, payload: dict) -> dict:
-        return await self._request("POST", path, payload=payload)
+    async def _post(self, path: str, payload: dict, request_id: str | None = None) -> dict:
+        request_id = request_id or uuid4().hex
+        if not re.fullmatch(r"[A-Za-z0-9-]{1,50}", request_id):
+            raise ValueError("Invalid QuickBooks request ID.")
+        return await self._request("POST", path, params={"requestid": request_id}, payload=payload)
 
     async def company_info(self) -> dict:
         body = await self._get(f"companyinfo/{self.realm_id}")
@@ -280,25 +305,27 @@ class QuickBooksClient:
             fields["PrimaryEmailAddr"] = {"Address": email}
         return fields
 
-    async def _sparse_update(self, entity: str, record_id: str, fields: dict) -> dict:
+    async def _sparse_update(self, entity: str, record_id: str, fields: dict,
+                             request_id: str | None = None) -> dict:
         current = await self.record(entity, record_id)
         payload = {"Id": record_id, "SyncToken": current["SyncToken"], "sparse": True, **fields}
-        return (await self._post(entity.lower(), payload))[entity]
+        return (await self._post(entity.lower(), payload, request_id))[entity]
 
-    async def create_customer(self, display_name: str, email: str | None = None) -> dict:
+    async def create_customer(self, display_name: str, email: str | None = None,
+                              request_id: str | None = None) -> dict:
         fields = self._customer_fields(display_name, email)
         if "DisplayName" not in fields:
             raise ValueError("Customer display name is required (max 500 characters).")
-        return (await self._post("customer", fields))["Customer"]
+        return (await self._post("customer", fields, request_id))["Customer"]
 
     async def update_customer(self, record_id: str, *, display_name: str | None = None,
-                              email: str | None = None) -> dict:
+                              email: str | None = None, request_id: str | None = None) -> dict:
         if display_name is None and email is None:
             raise ValueError("Provide a customer field to update.")
-        return await self._sparse_update("Customer", record_id, self._customer_fields(display_name, email))
+        return await self._sparse_update("Customer", record_id, self._customer_fields(display_name, email), request_id)
 
     async def create_invoice(self, customer_id: str, lines: list[dict],
-                             currency_id: str | None = None) -> dict:
+                             currency_id: str | None = None, request_id: str | None = None) -> dict:
         if not re.fullmatch(r"[A-Za-z0-9_-]+", customer_id):
             raise ValueError("Invalid customer ID.")
         if not isinstance(lines, list) or not 1 <= len(lines) <= 100:
@@ -324,10 +351,10 @@ class QuickBooksClient:
             if not re.fullmatch(r"[A-Za-z0-9_-]+", currency_id):
                 raise ValueError("Invalid QuickBooks currency ID.")
             payload["CurrencyRef"] = {"value": currency_id}
-        return (await self._post("invoice", payload))["Invoice"]
+        return (await self._post("invoice", payload, request_id))["Invoice"]
 
     async def update_invoice(self, record_id: str, *, due_date: date | None = None,
-                             private_note: str | None = None) -> dict:
+                             private_note: str | None = None, request_id: str | None = None) -> dict:
         if due_date is None and private_note is None:
             raise ValueError("Provide an invoice field to update.")
         fields: dict = {}
@@ -339,7 +366,7 @@ class QuickBooksClient:
             if not isinstance(private_note, str) or len(private_note) > 4000:
                 raise ValueError("Invoice note is too long.")
             fields["PrivateNote"] = private_note
-        return await self._sparse_update("Invoice", record_id, fields)
+        return await self._sparse_update("Invoice", record_id, fields, request_id)
 
 
 @register(SourceEnum.quickbooks)
@@ -478,8 +505,13 @@ class QuickBooksIntegration(SourceIntegrationInterface):
             since = datetime.fromisoformat(cursors["quickbooks_last_scan_at"])
         except (KeyError, TypeError, ValueError):
             since = None
+        try:
+            last_full_scan = datetime.fromisoformat(cursors["quickbooks_last_full_scan_at"])
+        except (KeyError, TypeError, ValueError):
+            last_full_scan = None
         full_scan = (since is None or since.tzinfo is None or since > started
-                     or started - since >= timedelta(days=29)
+                     or last_full_scan is None or last_full_scan.tzinfo is None
+                     or last_full_scan > started or started - last_full_scan >= timedelta(days=29)
                      or sorted(roots) != cursors.get("quickbooks_roots"))
         changes: list[DiscoveredFile] = []
         async with self.session() as client:
@@ -519,9 +551,29 @@ class QuickBooksIntegration(SourceIntegrationInterface):
                                 discovered.source_owner = f"quickbooks:{credentials.realm_id}"
                             changes.append(discovered)
                 if entity_full_scan:
-                    changes.extend(removals(known_entity - seen))
+                    # Offset pages can shift while records are edited. Verify every
+                    # apparent omission before removing a live indexed snapshot.
+                    for reference in sorted(known_entity - seen):
+                        _, record_id = reference.split("/", 1)
+                        try:
+                            row = await client.record(entity, record_id)
+                        except ResourceNotFound:
+                            changes.extend(removals([reference]))
+                            continue
+                        if row.get("status") == "Deleted":
+                            changes.extend(removals([reference]))
+                            continue
+                        discovered = self._discovered(entity, row, known)
+                        if discovered:
+                            if getattr(credentials, "realm_id", None):
+                                discovered.source_owner = f"quickbooks:{credentials.realm_id}"
+                            changes.append(discovered)
         changes.extend(removals(ref for ref in known if ref.split("/", 1)[0] not in roots))
-        return changes, {**cursors, "quickbooks_last_scan_at": started.isoformat(), "quickbooks_roots": sorted(roots)}
+        next_cursors = {**cursors, "quickbooks_last_scan_at": started.isoformat(),
+                        "quickbooks_roots": sorted(roots)}
+        if full_scan:
+            next_cursors["quickbooks_last_full_scan_at"] = started.isoformat()
+        return changes, next_cursors
 
     async def get_files_from_path(self, file_path: str, metadata=None, config=None, *args, **kwargs):
         try:
