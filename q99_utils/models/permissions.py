@@ -12,6 +12,9 @@ class PermissionTokens:
 
     AUTHENTICATED = "quantos:authenticated"
     ADMIN_ONLY = "quantos:group:quantos-admin"
+    # No principal receives this token. Keep downloaded content while an
+    # external ACL cannot be verified, without serving it to old readers.
+    UNVERIFIED_SOURCE_ACL = "quantos:system:unverified-source-acl"
     APP_SCOPE = "quantos"
 
     _GROUP_SCOPE_BY_SOURCE = {

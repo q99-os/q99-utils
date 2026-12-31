@@ -8,6 +8,7 @@ import io
 import json
 import math
 import re
+import time
 from typing import Awaitable, Callable
 
 import httpx
@@ -51,6 +52,10 @@ _REFERENCE = re.compile(r"^sheets/([0-9]+)/pages/([1-9][0-9]*)$")
 
 class SheetUnavailable(Exception):
     """A selected sheet was removed or the connected user lost access."""
+
+
+class SmartsheetRateLimited(IntegrationError):
+    """The provider could not verify the sheet before its request window reset."""
 
 
 def _row_document(sheet: dict) -> str:
@@ -125,6 +130,8 @@ class SmartsheetClient:
         credentials: OnboardingData,
         on_refresh: Callable[[OnboardingData], Awaitable[None]] | None = None,
         reload_credentials: Callable[[], Awaitable[OnboardingData]] | None = None,
+        acquire_refresh_lease: Callable[[], Awaitable[str | None]] | None = None,
+        release_refresh_lease: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         if not credentials.api_key:
             raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
@@ -132,6 +139,8 @@ class SmartsheetClient:
         self.base, _, self.mcp_url = region_urls(credentials.api_base)
         self.on_refresh = on_refresh
         self.reload_credentials = reload_credentials
+        self.acquire_refresh_lease = acquire_refresh_lease
+        self.release_refresh_lease = release_refresh_lease
         self._refresh_lock = asyncio.Lock()
 
     async def _use_persisted_token(self, rejected_access_token: str) -> bool:
@@ -145,40 +154,67 @@ class SmartsheetClient:
 
     async def _refresh(self, rejected_access_token: str) -> None:
         async with self._refresh_lock:
-            credentials = self.credentials
-            if credentials.api_key != rejected_access_token:
+            if self.credentials.api_key != rejected_access_token:
                 return  # another request already persisted the replacement pair
             if await self._use_persisted_token(rejected_access_token):
                 return
-            if not all((credentials.refresh_token, credentials.client_id, credentials.client_secret)):
-                raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
-            try:
-                tokens = await exchange_token(
-                    api_base=self.base,
-                    client_id=credentials.client_id,
-                    client_secret=credentials.client_secret,
-                    grant_type="refresh_token",
-                    value=credentials.refresh_token,
-                )
-            except CredentialExpired:
-                if self.reload_credentials is None:
-                    raise
-                # Another worker may have rotated this pair after our first read.
-                # Wait for its persistence before treating the grant as lost.
-                for delay in (0.5, 1, 2, 4, 8, 16):
+
+            lease = None
+            if self.acquire_refresh_lease:
+                # User Manager owns this Redis lease, so Engine and MCP share it.
+                # Readers wait for the winner's persisted pair before trying again.
+                for delay in (0, 0.5, 1, 2, 4, 8, 16, 16, 16, 16):
+                    if delay:
+                        await asyncio.sleep(delay)
                     if await self._use_persisted_token(rejected_access_token):
                         return
-                    await asyncio.sleep(delay)
+                    try:
+                        lease = await self.acquire_refresh_lease()
+                    except Exception as exc:
+                        raise IntegrationError("Smartsheet token refresh is temporarily unavailable.") from exc
+                    if lease:
+                        break
+                if not lease:
+                    raise IntegrationError("Smartsheet token refresh is busy. Try again shortly.")
+            try:
                 if await self._use_persisted_token(rejected_access_token):
                     return
-                raise
-            updated = credentials.model_copy(update={
-                "api_key": tokens["access_token"],
-                "refresh_token": tokens["refresh_token"],
-            })
-            if self.on_refresh:
-                await self.on_refresh(updated)
-            self.credentials = updated
+                credentials = self.credentials
+                if not all((credentials.refresh_token, credentials.client_id, credentials.client_secret)):
+                    raise CredentialExpired("Reconnect Smartsheet to continue.", source="smartsheet")
+                try:
+                    tokens = await exchange_token(
+                        api_base=self.base,
+                        client_id=credentials.client_id,
+                        client_secret=credentials.client_secret,
+                        grant_type="refresh_token",
+                        value=credentials.refresh_token,
+                    )
+                except CredentialExpired:
+                    if self.reload_credentials is None:
+                        raise
+                    # A worker from an older deployment may still be rotating the
+                    # same pair without a lease during rollout.
+                    for delay in (0.5, 1, 2, 4, 8, 16):
+                        if await self._use_persisted_token(rejected_access_token):
+                            return
+                        await asyncio.sleep(delay)
+                    if await self._use_persisted_token(rejected_access_token):
+                        return
+                    raise
+                updated = credentials.model_copy(update={
+                    "api_key": tokens["access_token"],
+                    "refresh_token": tokens["refresh_token"],
+                })
+                if self.on_refresh:
+                    await self.on_refresh(updated)
+                self.credentials = updated
+            finally:
+                if lease and self.release_refresh_lease:
+                    try:
+                        await self.release_refresh_lease(lease)
+                    except Exception:
+                        logger.warning("Could not release Smartsheet refresh lease", exc_info=True)
 
     async def me(self) -> dict:
         """Validate the grant and refresh once before handing its token to MCP."""
@@ -222,9 +258,17 @@ class SmartsheetClient:
                 raise SheetUnavailable("Smartsheet sheet is unavailable to this account.")
             if response.status_code == 429 and attempt < 5:
                 raw = response.headers.get("Retry-After", "")
-                delay = min(int(raw), 30) if raw.isdecimal() else min(2 ** attempt, 16)
+                reset = response.headers.get("X-RateLimit-Reset", "")
+                if raw.isdecimal():
+                    delay = min(int(raw), 30)
+                elif reset.isdecimal():
+                    delay = min(max(int(reset) - int(time.time()), 0), 30)
+                else:
+                    delay = min(2 ** attempt, 16)
                 await asyncio.sleep(delay)
                 continue
+            if response.status_code == 429:
+                raise SmartsheetRateLimited("Smartsheet is rate limiting this connection. Try the sync again shortly.")
             if response.status_code >= 400:
                 raise IntegrationError(f"Smartsheet request failed ({response.status_code}).")
             return response.json()
@@ -241,23 +285,34 @@ class SmartsheetClient:
         owner = sheet.get("owner")
         emails = {owner.strip().lower()} if isinstance(owner, str) and owner.strip() else set()
         group_ids: set[str] = set()
-        for scope in ("ITEM", "WORKSPACE"):
-            key = None
-            while True:
-                params = {"assetType": "sheet", "assetId": sheet_id, "sharingInclude": scope}
-                if key:
-                    params["lastKey"] = key
+        # WORKSPACE includes both direct and inherited shares. One paginated
+        # walk avoids doubling the rate-limit cost for every selected sheet.
+        key = None
+        seen_keys: set[str] = set()
+        while True:
+            params = {"assetType": "sheet", "assetId": sheet_id, "sharingInclude": "WORKSPACE"}
+            if key:
+                params["lastKey"] = key
+            try:
                 result = await self.get("shares", params=params)
-                for share in result.get("items", []):
-                    if share.get("type") == "USER" and share.get("email"):
-                        emails.add(share["email"].strip().lower())
-                    elif share.get("type") == "GROUP" and share.get("groupId"):
-                        group_ids.add(str(share["groupId"]))
-                key = result.get("lastKey")
-                if not key:
-                    break
+            except SheetUnavailable as exc:
+                raise IntegrationError("Smartsheet could not verify this sheet's shares.") from exc
+            for share in result.get("items", []):
+                if share.get("type") == "USER" and share.get("email"):
+                    emails.add(share["email"].strip().lower())
+                elif share.get("type") == "GROUP" and share.get("groupId"):
+                    group_ids.add(str(share["groupId"]))
+            key = result.get("lastKey")
+            if not key:
+                break
+            if key in seen_keys:
+                raise IntegrationError("Smartsheet repeated a share page.")
+            seen_keys.add(key)
         for group_id in group_ids:
-            group = await self.get(f"groups/{group_id}")
+            try:
+                group = await self.get(f"groups/{group_id}")
+            except SheetUnavailable as exc:
+                raise IntegrationError("Smartsheet could not verify a shared group.") from exc
             emails.update(member["email"].strip().lower() for member in group.get("members", []) if member.get("email"))
         return sorted(PermissionTokens.email(email) for email in emails if email)
 
@@ -279,7 +334,16 @@ class SmartsheetIntegration(SourceIntegrationInterface):
             latest = await self.get_credentials()
             return latest if self.source == SourceEnum.smartsheet_archive else await self.with_company_app(latest)
 
-        return SmartsheetClient(credentials, on_refresh=self.persist_tokens, reload_credentials=reload_credentials)
+        async def acquire_refresh_lease() -> str | None:
+            return await self.um_sdk.acquire_credential_refresh_lease(self.credential_id)
+
+        async def release_refresh_lease(lease: str) -> None:
+            await self.um_sdk.release_credential_refresh_lease(self.credential_id, lease)
+
+        return SmartsheetClient(
+            credentials, on_refresh=self.persist_tokens, reload_credentials=reload_credentials,
+            acquire_refresh_lease=acquire_refresh_lease, release_refresh_lease=release_refresh_lease,
+        )
 
     async def test_connection(self, data: OnboardingData) -> None:
         await (await self.client(data)).me()
@@ -340,6 +404,13 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                             permissions=permissions, change_kind=ChangeKind.PERMISSIONS_CHANGED,
                         ))
 
+            def quarantine_old_pages() -> None:
+                # A transient failure cannot prove the old readers still have
+                # access. Hide without re-embedding on the next healthy sync.
+                nonlocal permissions
+                permissions = [PermissionTokens.UNVERIFIED_SOURCE_ACL]
+                retain_old_pages()
+
             try:
                 before = (await client.get(f"sheets/{sheet_id}/version"))["version"]
                 first = await client.sheet_page(sheet_id, 1)
@@ -348,12 +419,10 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                 except (CredentialExpired, AppCredentialExpired):
                     raise
                 except (IntegrationError, httpx.HTTPError, KeyError, TypeError, ValueError):
-                    # An unreadable ACL must revoke the indexed pages, even if the
-                    # sheet contents are still accessible to the service account.
-                    versions.pop(sheet_id, None)
+                    quarantine_old_pages()
                     continue
                 if not permissions:
-                    versions.pop(sheet_id, None)
+                    quarantine_old_pages()
                     continue
                 if versions.get(sheet_id) == before and old_refs:
                     retain_old_pages()
@@ -398,7 +467,7 @@ class SmartsheetIntegration(SourceIntegrationInterface):
                 if permissions:
                     retain_old_pages()
                 else:
-                    versions.pop(sheet_id, None)
+                    quarantine_old_pages()
                 logger.warning("Smartsheet sheet %s could not be fully checked", sheet_id, exc_info=True)
                 continue
             found.update(sheet_found)

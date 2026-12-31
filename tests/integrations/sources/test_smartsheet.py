@@ -128,6 +128,64 @@ async def test_other_client_refresh_does_not_expire_same_grant(monkeypatch):
     assert refreshes == 2
 
 
+async def test_separate_clients_share_one_refresh_lease(monkeypatch):
+    persisted = _credentials()
+    refreshes = 0
+    lease_held = False
+    both_rejected = asyncio.Event()
+    old_reads = 0
+
+    async def answer(request):
+        nonlocal refreshes, old_reads
+        if request.url.path == "/2.0/token":
+            refreshes += 1
+            return httpx.Response(200, json={"access_token": "new-access", "refresh_token": "new-refresh"})
+        if request.headers["Authorization"] == "Bearer old-access":
+            old_reads += 1
+            if old_reads == 2:
+                both_rejected.set()
+            await both_rejected.wait()
+            return httpx.Response(401)
+        return httpx.Response(200, json={"id": 123})
+
+    async def save(data):
+        nonlocal persisted
+        persisted = data
+
+    async def reload():
+        return persisted
+
+    async def acquire():
+        nonlocal lease_held
+        if lease_held:
+            return None
+        lease_held = True
+        return "lease"
+
+    async def release(token):
+        nonlocal lease_held
+        assert token == "lease"
+        lease_held = False
+
+    _transport(monkeypatch, answer)
+    clients = [smartsheet.SmartsheetClient(
+        _credentials(), on_refresh=save, reload_credentials=reload,
+        acquire_refresh_lease=acquire, release_refresh_lease=release,
+    ) for _ in range(2)]
+    assert await asyncio.gather(*(client.me() for client in clients)) == [{"id": 123}] * 2
+    assert refreshes == 1
+    assert persisted.refresh_token == "new-refresh"
+
+
+async def test_exhausted_429_is_a_distinct_temporary_error(monkeypatch):
+    _transport(monkeypatch, lambda request: httpx.Response(429, headers={"Retry-After": "0"}))
+    sleep = AsyncMock()
+    monkeypatch.setattr(smartsheet.asyncio, "sleep", sleep)
+    with pytest.raises(smartsheet.SmartsheetRateLimited):
+        await smartsheet.SmartsheetClient(_credentials()).get("shares")
+    assert sleep.await_count == 5
+
+
 async def test_unavailable_company_app_is_transient_for_personal_grant():
     provider = SimpleNamespace(app_credentials=AsyncMock(return_value=None))
     integration = smartsheet.SmartsheetIntegration(
@@ -249,12 +307,13 @@ async def test_unchecked_sheet_revokes_its_index_without_blocking_other_sheets()
 
     found, cursors = await integration.files_discovery()
     assert {(item.reference, item.change_kind) for item in found} == {
-        (ref, ChangeKind.REMOVED), ("sheets/456/pages/1", ChangeKind.ADDED),
+        (ref, ChangeKind.PERMISSIONS_CHANGED), ("sheets/456/pages/1", ChangeKind.ADDED),
     }
-    assert cursors == {"sheet_versions": {"456": 4}}
+    assert next(item for item in found if item.reference == ref).permissions == [PermissionTokens.UNVERIFIED_SOURCE_ACL]
+    assert cursors == {"sheet_versions": {"123": 3, "456": 4}}
 
 
-async def test_share_lookup_failure_removes_old_readers():
+async def test_share_lookup_failure_quarantines_old_readers():
     ref = "sheets/123/pages/1"
     stored = {ref: SimpleNamespace(
         content_hash="old", permissions=[PermissionTokens.email("former@example.com")], status="success"
@@ -269,8 +328,35 @@ async def test_share_lookup_failure_removes_old_readers():
 
     found, cursors = await integration.files_discovery()
 
-    assert [(item.reference, item.change_kind) for item in found] == [(ref, ChangeKind.REMOVED)]
-    assert cursors == {"sheet_versions": {}}
+    assert [(item.reference, item.change_kind) for item in found] == [(ref, ChangeKind.PERMISSIONS_CHANGED)]
+    assert found[0].permissions == [PermissionTokens.UNVERIFIED_SOURCE_ACL]
+    assert cursors == {"sheet_versions": {"123": 3}}
+
+    # The next successful ACL check restores readers without downloading or
+    # embedding an unchanged page again.
+    stored[ref].permissions = found[0].permissions
+    integration.load_sync_cursors = AsyncMock(return_value=cursors)
+    client.sheet_permissions = AsyncMock(return_value=[PermissionTokens.email("current@example.com")])
+    restored, _ = await integration.files_discovery()
+    assert [(item.reference, item.change_kind, item.permissions) for item in restored] == [
+        (ref, ChangeKind.PERMISSIONS_CHANGED, [PermissionTokens.email("current@example.com")])
+    ]
+
+
+async def test_rate_limit_before_acl_verification_quarantines_old_pages():
+    ref = "sheets/123/pages/1"
+    stored = {ref: SimpleNamespace(
+        content_hash="old", permissions=[PermissionTokens.email("reader@example.com")], status="success"
+    )}
+    integration = _indexer(roots=["123"], indexed=stored, versions={"123": 3})
+    integration.client = AsyncMock(return_value=SimpleNamespace(
+        get=AsyncMock(side_effect=smartsheet.SmartsheetRateLimited("429")),
+    ))
+    found, cursors = await integration.files_discovery()
+    assert [(item.change_kind, item.permissions) for item in found] == [
+        (ChangeKind.PERMISSIONS_CHANGED, [PermissionTokens.UNVERIFIED_SOURCE_ACL])
+    ]
+    assert cursors == {"sheet_versions": {"123": 3}}
 
 
 @pytest.mark.parametrize("error", [CredentialExpired, AppCredentialExpired])
@@ -376,11 +462,13 @@ async def test_shares_include_direct_workspace_paginated_and_group_members():
     async def get(path, *, params=None):
         if path == "groups/9":
             return {"members": [{"email": "group@example.com"}]}
-        if params["sharingInclude"] == "WORKSPACE":
-            return {"items": [{"type": "USER", "email": "workspace@example.com"}]}
         if params.get("lastKey"):
             return {"items": [{"type": "GROUP", "groupId": 9}]}
-        return {"items": [{"type": "USER", "email": "direct@example.com"}], "lastKey": "next"}
+        assert params["sharingInclude"] == "WORKSPACE"
+        return {"items": [
+            {"type": "USER", "email": "direct@example.com"},
+            {"type": "USER", "email": "workspace@example.com"},
+        ], "lastKey": "next"}
 
     client.get = AsyncMock(side_effect=get)
     permissions = await client.sheet_permissions("123", {"owner": "Owner@example.com"})
@@ -388,7 +476,7 @@ async def test_shares_include_direct_workspace_paginated_and_group_members():
     assert permissions == sorted(PermissionTokens.email(email) for email in (
         "owner@example.com", "direct@example.com", "workspace@example.com", "group@example.com"
     ))
-    assert client.get.await_count == 4
+    assert client.get.await_count == 3
 
 
 async def test_download_renders_column_names_and_rejects_unselected_sheet():

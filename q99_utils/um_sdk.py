@@ -166,6 +166,15 @@ class UserManagerSDK:
 
         return await self._request(method="POST", url=url)
 
+    async def acquire_credential_refresh_lease(self, credential_id: str) -> str | None:
+        url = f"{USER_MANAGER_URL}/v1/credentials/{credential_id}/refresh-lease/"
+        result = await self._request(method="POST", url=url)
+        return result["lease"] if result["acquired"] else None
+
+    async def release_credential_refresh_lease(self, credential_id: str, lease: str) -> None:
+        url = f"{USER_MANAGER_URL}/v1/credentials/{credential_id}/refresh-lease/"
+        await self._request(method="DELETE", url=url, json={"lease": lease})
+
     async def validate_token(
         self,
         *,
