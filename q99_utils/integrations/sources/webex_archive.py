@@ -128,7 +128,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                     if not isinstance(items, list):
                         raise IntegrationError("Webex returned an invalid organizational transcript page.")
                     for item in items:
-                        if not isinstance(item, dict) or item.get("status") != "available":
+                        if not isinstance(item, dict) or item.get("status") not in {"available", "deleted"}:
                             continue
                         meeting_id, transcript_id = item.get("meetingId"), item.get("id")
                         created = item.get("startTime")
@@ -136,7 +136,9 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                                 and isinstance(created, str) and (_date(created) or 0) >= int(cutoff.timestamp())):
                             continue
                         found[transcript_id] = {
-                            "resource": "meetingTranscripts", "type": "created", "created": created,
+                            "resource": "meetingTranscripts",
+                            "type": "deleted" if item["status"] == "deleted" else "created",
+                            "created": created,
                             "data": {"id": transcript_id, "meetingId": meeting_id,
                                      "meetingTitle": item.get("meetingTopic")},
                         }
@@ -150,19 +152,28 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
 
     async def list_tree(self, path: str = "") -> tuple[list[ResourceNode], bool]:
         """Browse spaces and meetings seen in compliance events during the last 90 days."""
+        nodes, next_cursor = await self.list_tree_page(path)
+        return nodes, bool(next_cursor)
+
+    async def list_tree_page(self, path: str = "", cursor: str | None = None) -> tuple[list[ResourceNode], str | None]:
+        """Return one bounded page of browse results and its Webex continuation link."""
         if not path:
+            if cursor:
+                raise ValueError("A Webex browse cursor requires a category.")
             return [
                 ResourceNode(name="Spaces", path="room", node_type="folder", has_children=True),
                 ResourceNode(name="Meetings with transcripts", path="meeting", node_type="folder", has_children=True),
-            ], False
+            ], None
         if path not in {"room", "meeting"}:
-            return [], False
+            return [], None
 
         client = await self.client()
         now = datetime.now(timezone.utc)
         resource = "messages" if path == "room" else "meetingTranscripts"
+        if cursor and (not cursor.startswith("https://webexapis.com/v1/events?")):
+            raise ValueError("Invalid Webex browse cursor.")
         seen: dict[str, tuple[dict, str | None]] = {}
-        next_url = None
+        next_url = cursor
         for _ in range(MAX_EVENT_PAGES):
             response = await client._request(
                 "" if next_url else "/events", absolute_url=next_url,
@@ -185,10 +196,18 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             if not next_url:
                 break
 
-        if path == "meeting":
+        if path == "meeting" and not next_url:
+            available_meetings: set[str] = set()
+            deleted_meetings: set[str] = set()
             for event in await self._transcript_catalog(client, now):
-                data = event["data"]
-                seen[data["meetingId"]] = (data, event["created"])
+                meeting_id = event["data"]["meetingId"]
+                if event["type"] == "deleted":
+                    deleted_meetings.add(meeting_id)
+                else:
+                    available_meetings.add(meeting_id)
+                    seen[meeting_id] = (event["data"], event["created"])
+            for meeting_id in deleted_meetings - available_meetings:
+                seen.pop(meeting_id, None)
 
         nodes = []
         for identifier, (data, created) in seen.items():
@@ -214,7 +233,7 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
             nodes.append(ResourceNode(
                 name=str(title), path=f"{path}/{quote(identifier, safe='')}", node_type="folder",
             ))
-        return sorted(nodes, key=lambda node: node.name.casefold()), bool(next_url)
+        return sorted(nodes, key=lambda node: node.name.casefold()), next_url
 
     @staticmethod
     def _selected(reference: str, roots: list[str] | None) -> bool:
@@ -556,9 +575,17 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
     async def files_discovery(self, max_event_pages: int = MAX_EVENT_PAGES) -> tuple[list[DiscoveredFile], dict]:
         if max_event_pages < 1:
             raise ValueError("max_event_pages must be positive.")
-        client = await self.client()
         roots = (await self.get_credentials()).root_folders
         current = await self.load_sync_cursors()
+        if roots == []:
+            known = await self.context.file_store.indexed_files(
+                credential_id=self.credential_id, source=str(self.source),
+            ) if self.credential_id and self.context.file_store else {}
+            return [
+                DiscoveredFile(name=ref.rsplit("/", 1)[-1], reference=ref, change_kind=ChangeKind.REMOVED)
+                for ref in known
+            ], {}
+        client = await self.client()
         now = datetime.now(timezone.utc)
         next_url = current.get("webex_events_next")
         try:
@@ -726,7 +753,18 @@ class WebexArchiveIntegration(SourceIntegrationInterface):
                     data = event["data"]
                     meeting_id, transcript_id = data["meetingId"], data["id"]
                     ref = f"meeting/{quote(meeting_id, safe='')}/transcript/{quote(transcript_id, safe='')}"
-                    if ref in already_changed or not self._selected(ref, roots):
+                    if not self._selected(ref, roots):
+                        continue
+                    if event["type"] == "deleted":
+                        changes[:] = [change for change in changes if change.reference != ref]
+                        new_pending.pop(f"transcript:{meeting_id}:{transcript_id}", None)
+                        if ref in known:
+                            changes.append(DiscoveredFile(
+                                name=ref.rsplit("/", 1)[-1], reference=ref,
+                                change_kind=ChangeKind.REMOVED,
+                            ))
+                        continue
+                    if ref in already_changed:
                         continue
                     transcript = await self._created_transcript(event, client, known, skipped)
                     if transcript:

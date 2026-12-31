@@ -105,6 +105,39 @@ async def test_archive_tree_groups_recent_spaces_and_meetings():
 
 
 @pytest.mark.asyncio
+async def test_archive_tree_can_continue_past_twenty_event_pages():
+    item = integration()
+    client = AsyncMock()
+    pages = 0
+
+    async def request(path, *, params=None, absolute_url=None):
+        nonlocal pages
+        pages += 1
+        if pages <= 20:
+            return page([{
+                "resource": "messages", "type": "created",
+                "data": {"roomId": f"text-only-{pages}", "text": "No attachment"},
+            }], f"https://webexapis.com/v1/events?after={pages}")
+        return page([{
+            "resource": "messages", "type": "created",
+            "data": {"roomId": "space-with-files", "files": ["https://webexapis.com/v1/contents/file"]},
+        }])
+
+    client._request.side_effect = request
+    client._json.return_value = {"title": "Files", "type": "group"}
+    item.client = AsyncMock(return_value=client)
+
+    first, cursor = await item.list_tree_page("room")
+    second, end = await item.list_tree_page("room", cursor)
+
+    assert first == []
+    assert cursor == "https://webexapis.com/v1/events?after=20"
+    assert [(node.path, node.name) for node in second] == [("room/space-with-files", "Files")]
+    assert end is None
+    assert pages == 21
+
+
+@pytest.mark.asyncio
 async def test_transcript_catalog_discovers_meeting_without_compliance_event():
     item = integration()
     client = AsyncMock()
@@ -143,6 +176,54 @@ async def test_transcript_catalog_discovers_meeting_without_compliance_event():
     assert all(window["siteUrl"] == "example.webex.com" for window in requested_windows)
     assert all((_date(window["to"]) - _date(window["from"])) <= 30 * 86400
                for window in requested_windows)
+
+
+@pytest.mark.asyncio
+async def test_deleted_organizational_transcript_is_removed_without_downloading():
+    ref = "meeting/meeting-1/transcript/transcript-1"
+    item = integration({ref: IndexedFile(None, None, [PermissionTokens.email("host@example.com")])})
+    client = AsyncMock()
+    client.credentials.site_name = "example.webex.com"
+    started = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    async def request(path, *, params=None, absolute_url=None):
+        if path == "/events" and params["resource"] == "meetingTranscripts":
+            return page([{
+                "resource": "meetingTranscripts", "type": "created",
+                "data": {"id": "transcript-1", "meetingId": "meeting-1", "hostEmail": "other@example.com"},
+            }])
+        if path in {"/events", "/meetingTranscripts"}:
+            return page([])
+        if path == "/admin/meetingTranscripts":
+            return page([{
+                "id": "transcript-1", "meetingId": "meeting-1", "startTime": started,
+                "status": "deleted",
+            }])
+        raise AssertionError(path or absolute_url)
+
+    client._request.side_effect = request
+    item.client = AsyncMock(return_value=client)
+
+    meetings, _ = await item.list_tree("meeting")
+    changes, _ = await item.files_discovery()
+
+    assert meetings == []
+    assert [(change.reference, change.change_kind) for change in changes] == [(ref, ChangeKind.REMOVED)]
+    client.download.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_empty_selection_removes_known_files_without_provider_calls():
+    ref = "room/r1/message/m1/attachment/file"
+    item = integration({ref: IndexedFile(None, None, [UNMAPPED])})
+    item.get_credentials.return_value.root_folders = []
+    item.client = AsyncMock(side_effect=AssertionError("Webex must not be called"))
+
+    changes, cursor = await item.files_discovery()
+
+    assert [(change.reference, change.change_kind) for change in changes] == [(ref, ChangeKind.REMOVED)]
+    assert cursor == {}
+    item.client.assert_not_awaited()
 
 
 @pytest.mark.asyncio
