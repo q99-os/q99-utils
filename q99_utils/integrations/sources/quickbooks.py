@@ -106,6 +106,13 @@ def _response_body(response: httpx.Response) -> dict:
                 body = response.json()
             except ValueError:
                 body = None
+            if status == 400 and isinstance(body, dict):
+                fault = body.get("Fault")
+                errors = fault.get("Error") if isinstance(fault, dict) else None
+                if isinstance(errors, list) and any(
+                    isinstance(error, dict) and str(error.get("code")) == "610" for error in errors
+                ):
+                    raise ResourceNotFound("QuickBooks resource not found.", source="quickbooks")
             message = _fault_message(body) if isinstance(body, dict) else None
             if message:
                 raise IntegrationError(message)

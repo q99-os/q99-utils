@@ -312,6 +312,14 @@ async def test_record_read_checks_entity_and_id():
 
 
 @pytest.mark.asyncio
+async def test_deleted_record_fault_610_is_not_found():
+    response = httpx.Response(400, json={"Fault": {"Error": [{"code": "610", "Message": "Object Not Found"}]}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response)) as http:
+        with pytest.raises(ResourceNotFound):
+            await client(http, lambda *_: None).record("Invoice", "42")
+
+
+@pytest.mark.asyncio
 async def test_untrusted_query_names_and_expired_cdc_window_never_make_requests():
     def fail(_):
         pytest.fail("Invalid input reached QuickBooks")
